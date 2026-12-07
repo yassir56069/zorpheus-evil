@@ -1,7 +1,17 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  serverExternalPackages: [
+    '@libsql/client',
+    'libsql',
+    'discord.js',
+    '@discordjs/ws',
+    'zlib-sync',
+    'utf-8-validate',
+    'bufferutil',
+    'canvas',
+    'sharp',
+  ],
   cacheComponents: true,
   partialPrefetching: true,
 };

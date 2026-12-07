@@ -9,9 +9,19 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "canvas": "^3.2.3",
+    "discord-api-types": "^0.38.62",
+    "discord-interactions": "^4.4.0",
+    "discord.js": "^14.28.1",
+    "dotenv": "^18.0.10",
     "next": "16.5.0",
+    "node-vibrant": "^4.0.4",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "rss-parser": "^3.13.0",
+    "sharp": "^0.35.6",
+    "tweetnacl": "^1.0.3"
   },
   "devDependencies": {
     "@types/node": "^20",
