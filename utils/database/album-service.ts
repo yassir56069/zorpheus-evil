@@ -45,146 +45,115 @@ export interface UserRatingSearchResult {
     userScore: number;
 }
 
-//#region Global Stats
+//#region Live Ranking Helpers
 
 /**
- * Retrieves the cached global average rating, updating it if it's older than 1 hour.
+ * Global average rating, computed inline by SQLite (one aggregate scan, no rows
+ * returned to JS, nothing stored). Falls back to 7.0 when there are no ratings.
+ * Used as the prior in the Bayesian weighted score.
  */
-async function getGlobalAverage(): Promise<number> {
-    try {
-        const cacheRes = await db.execute({
-            sql: `SELECT value, (julianday('now') - julianday(updatedAt)) * 24 as hoursOld FROM system_stats WHERE key = 'global_rating_avg' LIMIT 1`,
-            args: []
-        });
+export const GLOBAL_AVG_SQL = `COALESCE((SELECT AVG(score) FROM ratings WHERE score > 0), 7.0)`;
 
-        const cache = cacheRes.rows[0];
-        
-        // Let SQLite handle the date math to prevent JS "Invalid Date" parsing errors
-        if (!cache || (cache.hoursOld as number) > 1) {
-            const refreshRes = await db.execute({
-                sql: `SELECT AVG(score) as newAvg FROM ratings WHERE score > 0`,
-                args: []
-            });
-            
-            const newAvg = (refreshRes.rows[0]?.newAvg as number) || 7.0;
+/**
+ * Ranked CTE: assigns a server rank to every album with at least N ratings.
+ * Expects an `AlbumSums` CTE in scope (see buildAlbumSumsCTE) and ONE bind
+ * parameter: the minimum rating count.
+ */
+const RANKED_CTE = `
+    Ranked AS (
+        SELECT albumId, ratingCount, avgScore, weightedScore,
+               RANK() OVER(ORDER BY weightedScore DESC, ratingCount DESC) as albumRank
+        FROM AlbumSums
+        WHERE ratingCount >= ?
+    )
+`;
 
-            await db.execute({
-                sql: `INSERT INTO system_stats (key, value, updatedAt) 
-                      VALUES ('global_rating_avg', ?, CURRENT_TIMESTAMP)
-                      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = CURRENT_TIMESTAMP`,
-                args: [newAvg]
-            });
-            return newAvg;
-        }
-
-        return cache.value as number;
-    } catch (e) {
-        console.error("Error fetching global average:", e);
-        return 7.0;
-    }
+export interface AlbumSumsOptions {
+    days?: number;
+    genre?: string;
+    minRatings: number;
 }
 
 /**
- * The "Lazy Cron Job" caching mechanism.
- * If 1 hour has passed (or if the cache was invalidated), this recalculates the ranks 
- * for ALL albums and saves them to a dedicated 'album_ranking_cache' table. 
+ * Builds a `WITH ...` clause that ends in an `AlbumSums` CTE with one row per
+ * canonical album: albumId, ratingCount, avgScore, weightedScore, mostRecentRating.
+ * Ratings on alias albums are folded into their canonical album (best score per user).
+ *
+ * Callers append further CTEs with `,` or go straight to a SELECT. The returned
+ * `args` hold the bind values used by the clause, in order; push the rest after them.
+ *
+ * Everything is computed inside SQLite and only the final LIMIT-ed rows reach
+ * Node, so memory use stays flat no matter how many ratings exist.
  */
-// 1. Make sure to export this so music-page-service can call it
+export function buildAlbumSumsCTE({ days, genre, minRatings }: AlbumSumsOptions): { cte: string; args: any[] } {
+    const args: any[] = [];
+
+    let genreCTE = '';
+    let genreJoin = '';
+    if (genre) {
+        genreCTE = `
+        ValidGenreAlbums AS (
+            SELECT DISTINCT COALESCE(c.slug, a.slug) as canonical_slug
+            FROM albums a
+            LEFT JOIN albums c ON a.canonicalId = c.id
+            JOIN album_genres ag ON ag.albumId = a.slug
+            JOIN genres g ON ag.genreId = g.genreId
+            WHERE g.genreName = ?
+        ),`;
+        genreJoin = `JOIN ValidGenreAlbums vga ON vga.canonical_slug = COALESCE(c.slug, a.slug)`;
+        args.push(genre.toLowerCase());
+    }
+
+    let dateFilter = '';
+    if (days && days > 0) {
+        // Bound parameter instead of string interpolation
+        dateFilter = `AND r.createdAt >= datetime('now', ?)`;
+        args.push(`-${Math.floor(days)} days`);
+    }
+
+    const min = Math.floor(minRatings);
+
+    const cte = `
+        WITH ${genreCTE}
+        CombinedRatings AS (
+            SELECT COALESCE(c.slug, a.slug) as albumId, r.userId,
+                   MAX(r.score) as score, MAX(r.updatedAt) as lastRated
+            FROM ratings r
+            JOIN albums a ON r.albumId = a.slug
+            LEFT JOIN albums c ON a.canonicalId = c.id
+            ${genreJoin}
+            WHERE r.score > 0 ${dateFilter}
+            GROUP BY COALESCE(c.slug, a.slug), r.userId
+        ),
+        AlbumSums AS (
+            SELECT 
+                albumId,
+                COUNT(userId) as ratingCount,
+                AVG(score) as avgScore,
+                (SUM(score) + (${min} * ${GLOBAL_AVG_SQL})) / (COUNT(userId) + ${min}) as weightedScore,
+                MAX(lastRated) as mostRecentRating
+            FROM CombinedRatings
+            GROUP BY albumId
+        )
+    `;
+
+    return { cte, args };
+}
+
+/**
+ * @deprecated Rankings are no longer cached; every query is computed live.
+ * Kept as a no-op so any remaining callers keep compiling. Safe to delete
+ * once nothing imports it.
+ */
 export async function ensureAlbumRankingsCache(): Promise<boolean> {
-    const globalAvg = await getGlobalAverage();
-    
-    try {
-        const cacheRes = await db.execute({
-            sql: `SELECT value, (julianday('now') - julianday(updatedAt)) * 24 as hoursOld FROM system_stats WHERE key = 'album_rankings_cache' LIMIT 1`,
-            args: []
-        });
-
-        const cache = cacheRes.rows[0];
-        
-        if (!cache || (cache.hoursOld as number) > 1) {
-            // Added mostRecentRating column
-            await db.execute({
-                sql: `CREATE TABLE IF NOT EXISTS album_ranking_cache (
-                    slug TEXT PRIMARY KEY,
-                    ratingCount INTEGER,
-                    avgScore REAL,
-                    weightedScore REAL,
-                    rank INTEGER,
-                    mostRecentRating TIMESTAMP 
-                )`,
-                args: []
-            });
-
-            await db.execute({
-                sql: `
-                    WITH CanonicalAlbums AS (
-                        SELECT a.slug as original_slug, COALESCE(c.slug, a.slug) as canonical_slug
-                        FROM albums a
-                        LEFT JOIN albums c ON a.canonicalId = c.id
-                    ),
-                    CombinedRatings AS (
-                        SELECT ca.canonical_slug as albumId, r.userId, MAX(r.score) as score, MAX(r.updatedAt) as lastRated
-                        FROM ratings r
-                        JOIN CanonicalAlbums ca ON r.albumId = ca.original_slug
-                        WHERE r.score > 0
-                        GROUP BY ca.canonical_slug, r.userId
-                    ),
-                    AlbumSums AS (
-                        SELECT 
-                            c.albumId, 
-                            COUNT(c.userId) as ratingCount,
-                            (CAST(SUM(c.score) AS FLOAT) / COUNT(c.userId)) as avgScore,
-                            (SUM(c.score) + (${MIN_RATINGS_TO_RANK} * ${globalAvg})) / (COUNT(c.userId) + ${MIN_RATINGS_TO_RANK}) as weightedScore,
-                            MAX(c.lastRated) as mostRecentRating
-                        FROM CombinedRatings c
-                        GROUP BY c.albumId
-                    ),
-                    RankedAlbums AS (
-                        SELECT 
-                            albumId, ratingCount, avgScore, weightedScore, mostRecentRating,
-                            CASE WHEN ratingCount >= ${MIN_RATINGS_TO_RANK} THEN 
-                                RANK() OVER(ORDER BY weightedScore DESC, ratingCount DESC)
-                            ELSE NULL END as rank
-                        FROM AlbumSums
-                    )
-                    INSERT OR REPLACE INTO album_ranking_cache (slug, ratingCount, avgScore, weightedScore, rank, mostRecentRating)
-                    SELECT albumId, ratingCount, avgScore, weightedScore, rank, mostRecentRating FROM RankedAlbums;
-                `,
-                args: []
-            });
-
-            // IMPORTANT: Remove the DELETE WHERE ratingCount < MIN_RATINGS_TO_RANK line!
-            // We want ALL albums in this table so the music page can query them.
-
-            await db.execute({
-                sql: `INSERT INTO system_stats (key, value, updatedAt) 
-                      VALUES ('album_rankings_cache', '1', CURRENT_TIMESTAMP)
-                      ON CONFLICT(key) DO UPDATE SET updatedAt = CURRENT_TIMESTAMP`,
-                args: []
-            });
-        }
-        return true;
-    } catch (e) {
-        console.error("Error refreshing album rankings cache:", e);
-        return false;
-    }
+    return true;
 }
-
 
 /**
- * Triggers a full rebuild the next time rankings are queried by resetting the time 
- * on BOTH the rankings cache and the global average cache.
+ * @deprecated There is no cache to invalidate anymore. No-op kept for
+ * compatibility; safe to delete once nothing imports it.
  */
-export async function invalidateCaches() {
-    try {
-        await db.execute({
-            sql: `UPDATE system_stats SET updatedAt = '1970-01-01' WHERE key IN ('album_rankings_cache', 'global_rating_avg')`,
-            args: []
-        });
-    } catch (e) {
-        console.error("[CACHE] Error invalidating caches:", e);
-    }
-}
+export async function invalidateCaches(): Promise<void> {}
 
 //#endregion
 
@@ -275,6 +244,7 @@ export async function searchUserRatings(userId: string, query: string): Promise<
 //#region  User Rating Server Chart
 /**
  * Retrieves the top rated albums on the server that a specific user HAS NOT rated yet.
+ * Always computed live from the ratings table.
  */
 export async function getTopUnratedAlbums(userId: string, options: {
     page?: number;
@@ -285,116 +255,30 @@ export async function getTopUnratedAlbums(userId: string, options: {
     const { page = 1, limit = 20, days, genre } = options;
     const offset = (page - 1) * limit;
 
-    // Fast cache path
-    if (!days && !genre) {
-        const cacheReady = await ensureAlbumRankingsCache();
-        if (cacheReady) {
-            const sql = `
-                WITH CanonicalAlbums AS (
-                    SELECT a.slug as original_slug, COALESCE(c.slug, a.slug) as canonical_slug
-                    FROM albums a
-                    LEFT JOIN albums c ON a.canonicalId = c.id
-                ),
-                UserRatedAlbums AS (
-                    SELECT DISTINCT ca.canonical_slug
-                    FROM ratings r
-                    JOIN CanonicalAlbums ca ON r.albumId = ca.original_slug
-                    WHERE r.userId = ?
-                )
-                SELECT 
-                    a.name, a.artistName, a.slug, a.coverArtUrl,
-                    c.ratingCount, c.avgScore, c.weightedScore, c.rank as serverRank
-                FROM album_ranking_cache c
-                JOIN albums a ON c.slug = a.slug
-                LEFT JOIN UserRatedAlbums ura ON c.slug = ura.canonical_slug
-                WHERE ura.canonical_slug IS NULL AND c.rank IS NOT NULL
-                ORDER BY c.rank ASC
-                LIMIT ? OFFSET ?
-            `;
-            const result = await db.execute({ sql, args: [userId, limit, offset] });
-            
-            if (result.rows.length > 0 || page > 1) {
-                return result.rows as any[];
-            }
-        }
-    }
-
-    // Dynamic fallback for queries with filters, or if the cache is unexpectedly empty
-    const globalAvg = await getGlobalAverage(); 
-
-    const dateFilter = days ? `AND r.createdAt >= datetime('now', '-${days} days')` : '';
     const minRatings = genre ? 3 : MIN_RATINGS_TO_RANK;
-
-    let genreCTE = '';
-    let genreJoin = '';
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const args: any[] = [userId];
-
-    if (genre) {
-        genreCTE = `
-        ValidGenreAlbums AS (
-            SELECT DISTINCT COALESCE(c.slug, a.slug) as canonical_slug
-            FROM albums a
-            LEFT JOIN albums c ON a.canonicalId = c.id
-            JOIN album_genres ag ON ag.albumId = a.slug
-            JOIN genres g ON ag.genreId = g.genreId
-            WHERE g.genreName = ?
-        ),
-        `;
-        genreJoin = `JOIN ValidGenreAlbums vga ON ca.canonical_slug = vga.canonical_slug`;
-        args.push(genre.toLowerCase());
-    }
+    const { cte, args } = buildAlbumSumsCTE({ days, genre, minRatings });
 
     const sql = `
-        WITH CanonicalAlbums AS (
-            SELECT a.slug as original_slug, COALESCE(c.slug, a.slug) as canonical_slug
-            FROM albums a
-            LEFT JOIN albums c ON a.canonicalId = c.id
-        ),
+        ${cte},
         UserRatedAlbums AS (
-            SELECT DISTINCT ca.canonical_slug
+            SELECT DISTINCT COALESCE(c.slug, a.slug) as canonical_slug
             FROM ratings r
-            JOIN CanonicalAlbums ca ON r.albumId = ca.original_slug
+            JOIN albums a ON r.albumId = a.slug
+            LEFT JOIN albums c ON a.canonicalId = c.id
             WHERE r.userId = ?
         ),
-        ${genreCTE}
-        CombinedRatings AS MATERIALIZED (
-            SELECT ca.canonical_slug as albumId, r.userId, MAX(r.score) as score
-            FROM ratings r
-            JOIN CanonicalAlbums ca ON r.albumId = ca.original_slug
-            ${genreJoin}
-            WHERE r.score > 0 ${dateFilter}
-            GROUP BY ca.canonical_slug, r.userId
-        ),
-        AlbumSums AS (
-            SELECT 
-                c.albumId, 
-                SUM(c.score) as sumScore, 
-                COUNT(c.userId) as ratingCount,
-                (CAST(SUM(c.score) AS FLOAT) / COUNT(c.userId)) as avgScore,
-                (SUM(c.score) + (${minRatings} * ${globalAvg})) / (COUNT(c.userId) + ${minRatings}) as weightedScore
-            FROM CombinedRatings c
-            GROUP BY c.albumId
-        ),
-        RankedAlbums AS (
-            SELECT 
-                albumId, ratingCount, avgScore, weightedScore,
-                RANK() OVER(ORDER BY weightedScore DESC, ratingCount DESC) as serverRank
-            FROM AlbumSums
-            WHERE ratingCount >= ?
-        )
+        ${RANKED_CTE}
         SELECT 
             a.name, a.artistName, a.slug, a.coverArtUrl,
-            r.ratingCount, r.avgScore, r.weightedScore, r.serverRank
-        FROM RankedAlbums r
+            r.ratingCount, r.avgScore, r.weightedScore, r.albumRank as serverRank
+        FROM Ranked r
         JOIN albums a ON r.albumId = a.slug
-        LEFT JOIN UserRatedAlbums ura ON r.albumId = ura.canonical_slug
-        WHERE ura.canonical_slug IS NULL
-        ORDER BY r.serverRank ASC
+        WHERE NOT EXISTS (SELECT 1 FROM UserRatedAlbums ura WHERE ura.canonical_slug = r.albumId)
+        ORDER BY r.albumRank ASC, a.slug ASC
         LIMIT ? OFFSET ?
     `;
 
-    args.push(minRatings, limit, offset);
+    args.push(userId, minRatings, limit, offset);
     const result = await db.execute({ sql, args });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return result.rows as any[];
@@ -424,8 +308,6 @@ export async function searchArtists(query: string) {
 }
 
 export async function getArtistAlbums(artistName: string): Promise<ArtistAlbumStat[]> {
-    const globalAvg = await getGlobalAverage();
-
     const sql = `
         WITH TargetCanonicalSlugs AS (
             SELECT DISTINCT COALESCE(c.slug, a.slug) as canonical_slug,
@@ -459,7 +341,7 @@ export async function getArtistAlbums(artistName: string): Promise<ArtistAlbumSt
                 ar.albumId,
                 COUNT(ar.userId) as ratingCount,
                 AVG(ar.score) as avgScore,
-                (SUM(ar.score) + (${MIN_RATINGS_TO_RANK} * ${globalAvg})) / (COUNT(ar.userId) + ${MIN_RATINGS_TO_RANK}) as weightedScore
+                (SUM(ar.score) + (${MIN_RATINGS_TO_RANK} * ${GLOBAL_AVG_SQL})) / (COUNT(ar.userId) + ${MIN_RATINGS_TO_RANK}) as weightedScore
             FROM ArtistRatings ar
             GROUP BY ar.albumId
         )
@@ -486,7 +368,8 @@ export async function getArtistAlbums(artistName: string): Promise<ArtistAlbumSt
 
 
 /**
- * Retrieves the top rated albums with pagination and optional date filtering.
+ * Retrieves the top rated albums with pagination and optional date/genre filtering.
+ * Always computed live from the ratings table.
  */
 export async function getTopAlbums(options: {
     page?: number;
@@ -497,88 +380,18 @@ export async function getTopAlbums(options: {
     const { page = 1, limit = 20, days, genre } = options;
     const offset = (page - 1) * limit;
 
-    // Fast Cache path
-    if (!days && !genre) {
-        const cacheReady = await ensureAlbumRankingsCache();
-        if (cacheReady) {
-            const sql = `
-                SELECT 
-                    a.name, a.artistName, a.slug, a.coverArtUrl,
-                    c.ratingCount, c.avgScore, c.weightedScore
-                FROM album_ranking_cache c
-                JOIN albums a ON c.slug = a.slug
-                WHERE c.rank IS NOT NULL 
-                ORDER BY c.rank ASC
-                LIMIT ? OFFSET ?
-            `;
-            const result = await db.execute({ sql, args: [limit, offset] });
-            
-            // Seamless dynamic fallback if cache is empty unexpectedly
-            if (result.rows.length > 0 || page > 1) {
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                return result.rows as any[];
-            }
-        }
-    }
-    
-    // Dynamic fallback for queries with filters, or if cache failed/was empty
-    const globalAvg = await getGlobalAverage(); 
-
-    const dateFilter = days ? `AND r.createdAt >= datetime('now', '-${days} days')` : '';
     const minRatings = genre ? 3 : MIN_RATINGS_TO_RANK;
-
-    let genreCTE = '';
-    let genreJoin = '';
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const args: any[] = [];
-
-    if (genre) {
-        genreCTE = `
-        ValidGenreAlbums AS (
-            SELECT DISTINCT COALESCE(c.slug, a.slug) as canonical_slug
-            FROM albums a
-            LEFT JOIN albums c ON a.canonicalId = c.id
-            JOIN album_genres ag ON ag.albumId = a.slug
-            JOIN genres g ON ag.genreId = g.genreId
-            WHERE g.genreName = ?
-        ),
-        `;
-        genreJoin = `JOIN ValidGenreAlbums vga ON ca.canonical_slug = vga.canonical_slug`;
-        args.push(genre.toLowerCase());
-    }
+    const { cte, args } = buildAlbumSumsCTE({ days, genre, minRatings });
 
     const sql = `
-        WITH CanonicalAlbums AS (
-            SELECT a.slug as original_slug, COALESCE(c.slug, a.slug) as canonical_slug
-            FROM albums a
-            LEFT JOIN albums c ON a.canonicalId = c.id
-        ),
-        ${genreCTE}
-        CombinedRatings AS MATERIALIZED (
-            SELECT ca.canonical_slug as albumId, r.userId, MAX(r.score) as score
-            FROM ratings r
-            JOIN CanonicalAlbums ca ON r.albumId = ca.original_slug
-            ${genreJoin}
-            WHERE r.score > 0 ${dateFilter}
-            GROUP BY ca.canonical_slug, r.userId
-        ),
-        AlbumSums AS (
-            SELECT 
-                c.albumId, 
-                SUM(c.score) as sumScore, 
-                COUNT(c.userId) as ratingCount,
-                (CAST(SUM(c.score) AS FLOAT) / COUNT(c.userId)) as avgScore,
-                (SUM(c.score) + (${minRatings} * ${globalAvg})) / (COUNT(c.userId) + ${minRatings}) as weightedScore
-            FROM CombinedRatings c
-            GROUP BY c.albumId
-        )
+        ${cte}
         SELECT 
             a.name, a.artistName, a.slug, a.coverArtUrl,
             s.ratingCount, s.avgScore, s.weightedScore
         FROM AlbumSums s
         JOIN albums a ON s.albumId = a.slug
         WHERE s.ratingCount >= ?
-        ORDER BY s.weightedScore DESC, s.ratingCount DESC
+        ORDER BY s.weightedScore DESC, s.ratingCount DESC, a.slug ASC
         LIMIT ? OFFSET ?
     `;
 
@@ -596,67 +409,19 @@ export async function getDonorAlbums(options: {
 }) {
     const { page = 1, limit = 20, days, genre } = options;
     const offset = (page - 1) * limit;
-    
-    const globalAvg = await getGlobalAverage();
-
-    const dateFilter = days 
-        ? `AND r.createdAt >= datetime('now', '-${days} days')` 
-        : '';
 
     const minRatingsTarget = genre ? 3 : MIN_RATINGS_TO_RANK;
-
-    let genreCTE = '';
-    let genreJoin = '';
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const args: any[] =[];
-
-    if (genre) {
-        genreCTE = `
-        ValidGenreAlbums AS (
-            SELECT DISTINCT COALESCE(c.slug, a.slug) as canonical_slug
-            FROM albums a
-            LEFT JOIN albums c ON a.canonicalId = c.id
-            JOIN album_genres ag ON ag.albumId = a.slug
-            JOIN genres g ON ag.genreId = g.genreId
-            WHERE g.genreName = ?
-        ),
-        `;
-        genreJoin = `JOIN ValidGenreAlbums vga ON ca.canonical_slug = vga.canonical_slug`;
-        args.push(genre.toLowerCase());
-    }
+    const { cte, args } = buildAlbumSumsCTE({ days, genre, minRatings: minRatingsTarget });
 
     const sql = `
-        WITH CanonicalAlbums AS (
-            SELECT a.slug as original_slug, COALESCE(c.slug, a.slug) as canonical_slug
-            FROM albums a
-            LEFT JOIN albums c ON a.canonicalId = c.id
-        ),
-        ${genreCTE}
-        CombinedRatings AS (
-            SELECT ca.canonical_slug as albumId, r.userId, MAX(r.score) as score
-            FROM ratings r
-            JOIN CanonicalAlbums ca ON r.albumId = ca.original_slug
-            ${genreJoin}
-            WHERE r.score > 0 ${dateFilter}
-            GROUP BY ca.canonical_slug, r.userId
-        ),
-        AlbumSums AS (
-            SELECT 
-                c.albumId, 
-                SUM(c.score) as sumScore, 
-                COUNT(c.userId) as ratingCount,
-                (CAST(SUM(c.score) AS FLOAT) / COUNT(c.userId)) as avgScore,
-                (SUM(c.score) + (${minRatingsTarget} * ${globalAvg})) / (COUNT(c.userId) + ${minRatingsTarget}) as weightedScore
-            FROM CombinedRatings c
-            GROUP BY c.albumId
-        )
+        ${cte}
         SELECT 
             a.name, a.artistName, a.slug, a.coverArtUrl,
             s.ratingCount, s.avgScore, s.weightedScore
         FROM AlbumSums s
         JOIN albums a ON s.albumId = a.slug
         WHERE s.ratingCount < ? AND s.ratingCount > 0
-        ORDER BY s.ratingCount DESC, s.weightedScore DESC
+        ORDER BY s.ratingCount DESC, s.weightedScore DESC, a.slug ASC
         LIMIT ? OFFSET ?
     `;
 
@@ -833,85 +598,31 @@ export async function syncAlbumCover(artistName: string, albumName: string, cove
 }
 
 export async function getAlbumWithStats(slug: string): Promise<AlbumStats | null> {
-    const cacheReady = await ensureAlbumRankingsCache();
+    const { cte, args } = buildAlbumSumsCTE({ minRatings: MIN_RATINGS_TO_RANK });
 
-    if (cacheReady) {
-        const sql = `
-            WITH TargetAlbum AS (
-                SELECT COALESCE(c.slug, a.slug) as target_slug
-                FROM albums a
-                LEFT JOIN albums c ON a.canonicalId = c.id
-                WHERE a.slug = ?
-            
-                UNION 
-            
-                SELECT COALESCE(c.slug, a.slug) as target_slug
-                FROM albums a
-                LEFT JOIN albums c ON a.canonicalId = c.id
-                WHERE LENGTH(?) >= 95 AND a.slug LIKE ?
-                LIMIT 1
-            )
-            SELECT 
-                a.id, a.name, a.artistName, a.slug, a.mbid, a.releaseYear, a.coverArtUrl,
-                s.avgScore, s.weightedScore, s.ratingCount, s.rank
-            FROM albums a
-            JOIN TargetAlbum t ON a.slug = t.target_slug
-            LEFT JOIN album_ranking_cache s ON a.slug = s.slug
-        `;
-        const result = await db.execute({ sql, args:[slug, slug, slug + '%'] });
-        
-        // If we found it and it's ranked, return it. Unranked albums fall through gracefully.
-        if (result.rows.length > 0 && result.rows[0].rank != null) {
-            return result.rows[0] as unknown as AlbumStats;
-        }
-    }
-
-    // Dynamic fallback
-    const globalAvg = await getGlobalAverage();
-    const fallbackSql = `
-        WITH CanonicalAlbums AS (
-            SELECT a.slug as original_slug, COALESCE(c.slug, a.slug) as canonical_slug
-            FROM ratings r2
-            JOIN albums a ON r2.albumId = a.slug
-            LEFT JOIN albums c ON a.canonicalId = c.id
-            WHERE r2.score > 0
-            GROUP BY a.slug
-        ),
-        CombinedRatings AS (
-            SELECT ca.canonical_slug as albumId, r.userId, MAX(r.score) as score
-            FROM ratings r
-            JOIN CanonicalAlbums ca ON r.albumId = ca.original_slug
-            WHERE r.score > 0
-            GROUP BY ca.canonical_slug, r.userId
-        ),
-        AlbumSums AS (
-            SELECT c.albumId, COUNT(c.userId) as ratingCount,
-                (CAST(SUM(c.score) AS FLOAT) / COUNT(c.userId)) as avgScore,
-                (SUM(c.score) + (${MIN_RATINGS_TO_RANK} * ${globalAvg})) / (COUNT(c.userId) + ${MIN_RATINGS_TO_RANK}) as weightedScore
-            FROM CombinedRatings c
-            GROUP BY c.albumId
-        ),
-        RankedAlbums AS (
-            SELECT albumId, RANK() OVER(ORDER BY weightedScore DESC, ratingCount DESC) as rank
-            FROM AlbumSums WHERE ratingCount >= ?
-        ),
+    const sql = `
+        ${cte},
         TargetAlbum AS (
-            SELECT COALESCE(c.slug, a.slug) as target_slug FROM albums a
+            SELECT COALESCE(c.slug, a.slug) as target_slug
+            FROM albums a
             LEFT JOIN albums c ON a.canonicalId = c.id
             WHERE a.slug = ? OR (LENGTH(?) >= 95 AND a.slug LIKE ?)
             LIMIT 1
-        )
+        ),
+        ${RANKED_CTE}
         SELECT 
             a.id, a.name, a.artistName, a.slug, a.mbid, a.releaseYear, a.coverArtUrl,
-            s.avgScore, s.weightedScore, s.ratingCount, r.rank
+            s.avgScore, s.weightedScore, s.ratingCount, r.albumRank as rank
         FROM albums a
         JOIN TargetAlbum t ON a.slug = t.target_slug
         LEFT JOIN AlbumSums s ON a.slug = s.albumId
-        LEFT JOIN RankedAlbums r ON a.slug = r.albumId
+        LEFT JOIN Ranked r ON a.slug = r.albumId
     `;
-    const fallbackRes = await db.execute({ sql: fallbackSql, args:[MIN_RATINGS_TO_RANK, slug, slug, slug + '%'] });
-    if (fallbackRes.rows.length === 0) return null;
-    return fallbackRes.rows[0] as unknown as AlbumStats;
+    args.push(slug, slug, slug + '%', MIN_RATINGS_TO_RANK);
+
+    const result = await db.execute({ sql, args });
+    if (result.rows.length === 0) return null;
+    return result.rows[0] as unknown as AlbumStats;
 }
 
 export async function searchAlbums(query: string, legacySearch: boolean = false) {
@@ -1134,21 +845,24 @@ export async function canonizeAlbumById(targetId: number, canonId: number): Prom
 
 export async function getRandomTopUnhighlightedAlbum(topLimit: number): Promise<string | null> {
     try {
-        await ensureAlbumRankingsCache();
+        const { cte, args } = buildAlbumSumsCTE({ minRatings: MIN_RATINGS_TO_RANK });
 
         const sql = `
-            WITH EligibleTopAlbums AS (
-                SELECT c.slug
-                FROM album_ranking_cache c
-                JOIN albums a ON c.slug = a.slug
-                WHERE a.albumHighlight IS NULL AND c.rank IS NOT NULL
-                ORDER BY c.rank ASC
+            ${cte},
+            ${RANKED_CTE},
+            EligibleTopAlbums AS (
+                SELECT r.albumId as slug
+                FROM Ranked r
+                JOIN albums a ON a.slug = r.albumId
+                WHERE a.albumHighlight IS NULL
+                ORDER BY r.albumRank ASC
                 LIMIT ?
             )
             SELECT slug FROM EligibleTopAlbums ORDER BY RANDOM() LIMIT 1;
         `;
-        const result = await db.execute({ sql, args: [topLimit] });
-        
+        args.push(MIN_RATINGS_TO_RANK, topLimit);
+        const result = await db.execute({ sql, args });
+
         if (result.rows.length === 0) {
             console.warn("[DB] getRandomTopUnhighlightedAlbum found no eligible albums matching the criteria.");
             return null;

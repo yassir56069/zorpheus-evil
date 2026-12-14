@@ -18,10 +18,12 @@ import { withRenderLock, ChartBusyError } from '@/utils/render-lock';
 //#region Config & Fonts
 
 const MAX_TILES = 100;
-const MAX_DIM = 15; // allows 15x6, 10x10, 4x8, etc.
-const COVER_FETCH_CONCURRENCY = 4; // lowered from 6 to keep peak RAM gentle
+const MAX_DIM = 15;
+const COVER_FETCH_CONCURRENCY = 4;
 const COVER_TIMEOUT_MS = 8000;
+const MAX_COVER_BYTES = 3 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 9 * 1024 * 1024;
+const BUSY_MESSAGE = "⏳ I'm rendering a few charts right now — try again in a few seconds.";
 
 sharp.cache(false);
 sharp.concurrency(1);
@@ -56,7 +58,7 @@ const DAYS_MAP: Record<string, number> = {
 
 //#endregion
 
-//#region Concurrency Helper
+//#region Concurrency & Fetch Helpers
 
 async function mapPool<T>(
   items: T[],
@@ -71,6 +73,18 @@ async function mapPool<T>(
     }
   });
   await Promise.all(workers);
+}
+
+async function fetchCoverBuffer(url: string): Promise<Buffer> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(COVER_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+  const declared = Number(res.headers.get('content-length') ?? 0);
+  if (declared > MAX_COVER_BYTES) throw new Error(`Cover too large (${declared} bytes)`);
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > MAX_COVER_BYTES) throw new Error(`Cover too large (${buf.length} bytes)`);
+  return buf;
 }
 
 //#endregion
@@ -170,47 +184,34 @@ async function createRankedChartImage(
 
   const tileOps: OverlayOptions[] = new Array(albums.length);
 
-  // Phase 1: Download, draw badge onto each tile immediately, save as small JPEG
+  // Phase 1: Bounded-parallel fetch + resize + badge bake into small JPEG tiles
   await mapPool(albums, COVER_FETCH_CONCURRENCY, async (album, index) => {
     const row = Math.floor(index / gridWidth);
     const col = index % gridWidth;
     const left = col * imageSize;
     const top = row * imageSize;
-
     const globalRank = album.serverRank || (page - 1) * limit + index + 1;
 
-    let baseTile: Buffer;
-    let isMissingArt = false;
-
+    let baseTile: Buffer | null = null;
     try {
       const url = album.coverArtUrl;
-      if (!url) throw new Error('Missing Art URL');
-
-      const res = await fetch(url, { signal: AbortSignal.timeout(COVER_TIMEOUT_MS) });
-      if (!res.ok) throw new Error('Failed to fetch art');
-
-      const arrayBuffer = await res.arrayBuffer();
-      baseTile = await sharp(Buffer.from(arrayBuffer), { limitInputPixels: 25_000_000 })
-        .resize(imageSize, imageSize, { fit: 'cover' })
-        .toBuffer();
+      if (url) {
+        const raw = await fetchCoverBuffer(url);
+        baseTile = await sharp(raw, { limitInputPixels: 25_000_000 })
+          .resize(imageSize, imageSize, { fit: 'cover' })
+          .jpeg({ quality: 92 })
+          .toBuffer();
+      }
     } catch {
-      isMissingArt = true;
-      baseTile = await sharp({
-        create: {
-          width: imageSize,
-          height: imageSize,
-          channels: 4,
-          background: { r: 35, g: 35, b: 35, alpha: 1 },
-        },
-      })
-        .png()
-        .toBuffer();
+      baseTile = null;
     }
 
     const badgeCanvas = createCanvas(imageSize, imageSize);
     const ctx = badgeCanvas.getContext('2d');
 
-    if (isMissingArt) {
+    if (!baseTile) {
+      ctx.fillStyle = '#232323';
+      ctx.fillRect(0, 0, imageSize, imageSize);
       const artist = album.artist || album.artistName || 'Unknown Artist';
       const title = album.name || album.title || album.album || 'Unknown Album';
       drawMissingAlbumText(ctx, `${artist} - ${title}`, imageSize);
@@ -243,37 +244,53 @@ async function createRankedChartImage(
     ctx.font = `bold ${Math.floor(rankSize * 0.6)}px "Courier New"`;
     ctx.fillText(`${globalRank}`, 5 + rankSize * 0.6, 5 + rankSize * 0.7);
 
-    const badgeBuffer = badgeCanvas.toBuffer('image/png');
-    badgeCanvas.width = 0;
-    badgeCanvas.height = 0;
-
-    // Bake badge into the tile now and compress to JPEG so we free the PNG buffer immediately
-    const bakedTile = await sharp(baseTile)
-      .composite([{ input: badgeBuffer, left: 0, top: 0 }])
-      .jpeg({ quality: 90 })
-      .toBuffer();
+    let bakedTile: Buffer;
+    if (!baseTile) {
+      // No sharp pipeline needed at all for placeholder tiles
+      bakedTile = badgeCanvas.toBuffer('image/jpeg', { quality: 0.9 });
+      badgeCanvas.width = 0;
+      badgeCanvas.height = 0;
+    } else {
+      const badgeBuffer = badgeCanvas.toBuffer('image/png');
+      badgeCanvas.width = 0;
+      badgeCanvas.height = 0;
+      bakedTile = await sharp(baseTile)
+        .composite([{ input: badgeBuffer, left: 0, top: 0 }])
+        .jpeg({ quality: 90 })
+        .toBuffer();
+    }
 
     tileOps[index] = { input: bakedTile, left, top };
   });
 
-  // Phase 2: Serialized final composite so only 1 chart allocates full-canvas memory at a time
+  // Phase 2: Serialized final composite via shared render lock
   return withRenderLock(async () => {
-    const png = await sharp({
+    const base = sharp({
       create: {
         width: canvasWidth,
         height: canvasHeight,
-        channels: 4,
-        background: { r: 15, g: 15, b: 15, alpha: 1 },
+        channels: 3,
+        background: { r: 15, g: 15, b: 15 },
       },
-    })
-      .composite(tileOps)
-      .png({ compressionLevel: 6 })
+    }).composite(tileOps);
+
+    tileOps.length = 0;
+
+    if (albums.length <= 9) {
+      const png = await base.png({ compressionLevel: 6 }).toBuffer();
+      if (png.length <= MAX_UPLOAD_BYTES) return { buffer: png, ext: 'png' };
+      const jpg = await sharp(png).jpeg({ quality: 88 }).toBuffer();
+      return { buffer: jpg, ext: 'jpg' };
+    }
+
+    const jpg = await base
+      .jpeg({ quality: 90, chromaSubsampling: '4:4:4' })
       .toBuffer();
 
-    if (png.length <= MAX_UPLOAD_BYTES) return { buffer: png, ext: 'png' };
+    if (jpg.length <= MAX_UPLOAD_BYTES) return { buffer: jpg, ext: 'jpg' };
 
-    const jpg = await sharp(png).jpeg({ quality: 88 }).toBuffer();
-    return { buffer: jpg, ext: 'jpg' };
+    const smallerJpg = await sharp(jpg).jpeg({ quality: 78 }).toBuffer();
+    return { buffer: smallerJpg, ext: 'jpg' };
   });
 }
 
@@ -440,7 +457,10 @@ async function runSlashTopChart(
       } catch (error) {
         console.error(`[${kind} Top Chart Error]`, error);
         await updateResponse(interaction, {
-          content: 'An error occurred while generating the chart. The grid might be too large.',
+          content:
+            error instanceof ChartBusyError
+              ? BUSY_MESSAGE
+              : 'An error occurred while generating the chart. The grid might be too large.',
         }).catch(() => {});
       }
     })()
@@ -484,7 +504,9 @@ const PERIOD_ALIASES: Record<string, string> = {
   alltime: 'overall',
 };
 
-function parsePrefixTopChartArgs(args: string[]): { ok: true; opts: TopChartOpts } | { ok: false; error: string } {
+function parsePrefixTopChartArgs(
+  args: string[]
+): { ok: true; opts: TopChartOpts } | { ok: false; error: string } {
   const opts: TopChartOpts = {
     page: 1,
     gridWidth: 5,
@@ -500,7 +522,10 @@ function parsePrefixTopChartArgs(args: string[]): { ok: true; opts: TopChartOpts
       const w = Number(sizeMatch[1]);
       const h = Number(sizeMatch[2]);
       if (w < 1 || h < 1 || w > MAX_DIM || h > MAX_DIM || w * h > MAX_TILES) {
-        return { ok: false, error: `⚠️ Size must be up to ${MAX_TILES} tiles (e.g. \`5x5\`, \`10x10\`).` };
+        return {
+          ok: false,
+          error: `⚠️ Size must be up to ${MAX_TILES} tiles (e.g. \`5x5\`, \`10x10\`).`,
+        };
       }
       opts.gridWidth = w;
       opts.gridHeight = h;
@@ -508,11 +533,7 @@ function parsePrefixTopChartArgs(args: string[]): { ok: true; opts: TopChartOpts
     }
 
     if (PERIOD_ALIASES[t]) {
-      if (PERIOD_ALIASES[t] !== 'overall') {
-        opts.period = PERIOD_ALIASES[t];
-      } else {
-        opts.period = undefined;
-      }
+      opts.period = PERIOD_ALIASES[t] !== 'overall' ? PERIOD_ALIASES[t] : undefined;
       continue;
     }
 
@@ -563,7 +584,12 @@ async function runPrefixTopChart(kind: 'top' | 'unrated', message: Message, args
   } catch (error) {
     console.error(`[.${kind === 'unrated' ? 'topunrated' : 'topchart'} Error]`, error);
     await message
-      .reply({ content: 'An error occurred while generating the chart.' })
+      .reply({
+        content:
+          error instanceof ChartBusyError
+            ? BUSY_MESSAGE
+            : 'An error occurred while generating the chart.',
+      })
       .catch(() => {});
   } finally {
     stopTyping();

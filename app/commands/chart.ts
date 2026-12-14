@@ -12,22 +12,19 @@ import path from 'path';
 import { createCanvas, registerFont } from 'canvas';
 import { getUserLastFM, getAllLastFMUsers } from '@/utils/database/user-service';
 import { waitUntil } from '@/utils/background';
+import { withRenderLock, ChartBusyError } from '@/utils/render-lock';
 
 //#region Config / memory guards
 
-// Hard caps so a single chart can never balloon past a few tens of MB.
-const MAX_GRID_DIM = 10; // up to 10x10
+const MAX_GRID_DIM = 10;
 const MAX_TILES = 100;
-const COVER_FETCH_CONCURRENCY = 6; // parallel cover downloads
-const LASTFM_FETCH_CONCURRENCY = 4; // parallel Last.fm calls (server chart)
+const COVER_FETCH_CONCURRENCY = 4;
+const LASTFM_FETCH_CONCURRENCY = 4;
 const COVER_TIMEOUT_MS = 8000;
-const MAX_COVER_BYTES = 3 * 1024 * 1024; // refuse absurd "covers"
-const MAX_QUEUED_RENDERS = 3; // renders waiting behind the active one
-const MAX_UPLOAD_BYTES = 9 * 1024 * 1024; // Discord default upload cap is 10MB
+const MAX_COVER_BYTES = 3 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 9 * 1024 * 1024;
 const GREY_PLACEHOLDER_ID = '2a96cbd8b46e442fc41c2b86b821562f';
 
-// libvips: don't keep decoded images cached, and don't spin up extra threads/buffers.
-// (These are process-wide settings, so they also apply to any other command using sharp.)
 sharp.cache(false);
 sharp.concurrency(1);
 
@@ -58,10 +55,17 @@ type Album = {
   playcount: number | string;
 };
 
+type SlimAlbum = {
+  name: string;
+  artist: { name: string };
+  coverUrl: string | null;
+  playcount: number;
+};
+
 type ChartOptions = {
   gridWidth: number;
   gridHeight: number;
-  displayStyle: string; // 'no_names' | 'under' | 'topster'
+  displayStyle: string;
   period: string;
   filterRemastered: boolean;
   filterGreys: boolean;
@@ -82,14 +86,17 @@ const PERIOD_DISPLAY_NAMES: Record<string, string> = {
 
 //#endregion
 
-//#region Album filtering helpers (unchanged logic)
+//#region Album filtering helpers
 
-function isGreyImage(album: Album): boolean {
+function extractCoverUrl(album: Album): string | null {
   const imageUrl =
     album.image.find((img) => img.size === 'extralarge')?.['#text'] ||
     album.image.find((img) => img.size === 'large')?.['#text'] ||
     '';
-  return !imageUrl || imageUrl.trim() === '' || imageUrl.includes(`/${GREY_PLACEHOLDER_ID}.png`);
+  if (!imageUrl || imageUrl.trim() === '' || imageUrl.includes(`/${GREY_PLACEHOLDER_ID}.png`)) {
+    return null;
+  }
+  return imageUrl;
 }
 
 function normalizeString(str: string): string {
@@ -107,12 +114,12 @@ function getBaseName(albumName: string): string {
   return base === '' ? albumName : base;
 }
 
-function isBetterVersion(current: Album, incoming: Album): boolean {
-  const currentIsRemaster = current.name.toLowerCase().includes('remaster');
-  const incomingIsRemaster = incoming.name.toLowerCase().includes('remaster');
+function isBetterVersion(currentName: string, incomingName: string): boolean {
+  const currentIsRemaster = currentName.toLowerCase().includes('remaster');
+  const incomingIsRemaster = incomingName.toLowerCase().includes('remaster');
   if (currentIsRemaster && !incomingIsRemaster) return true;
   if (!currentIsRemaster && !incomingIsRemaster) {
-    return incoming.name.length < current.name.length;
+    return incomingName.length < currentName.length;
   }
   return false;
 }
@@ -123,20 +130,10 @@ function albumKey(album: Album, filterRemastered: boolean): string {
   return `${artistPart}-${normalizeString(baseName)}`;
 }
 
-function getCoverUrl(album: Album): string | null {
-  if (isGreyImage(album)) return null;
-  return (
-    album.image.find((img) => img.size === 'extralarge')?.['#text'] ||
-    album.image.find((img) => img.size === 'large')?.['#text'] ||
-    null
-  );
-}
-
 //#endregion
 
 //#region Concurrency helpers
 
-/** Run `fn` over `items` with at most `limit` in flight. `fn` must not throw. */
 async function mapPool<T>(
   items: T[],
   limit: number,
@@ -150,24 +147,6 @@ async function mapPool<T>(
     }
   });
   await Promise.all(workers);
-}
-
-class ChartBusyError extends Error {}
-
-// Only one compose/encode step runs at a time; a few can wait, the rest are rejected.
-let renderChain: Promise<unknown> = Promise.resolve();
-let renderWaiting = 0;
-
-async function withRenderLock<T>(fn: () => Promise<T>): Promise<T> {
-  if (renderWaiting >= MAX_QUEUED_RENDERS) throw new ChartBusyError();
-  renderWaiting++;
-  const run = renderChain.then(fn);
-  renderChain = run.catch(() => {});
-  try {
-    return await run;
-  } finally {
-    renderWaiting--;
-  }
 }
 
 //#endregion
@@ -211,14 +190,13 @@ async function getPlaceholderTile(size: number): Promise<Buffer> {
     tile = await sharp({
       create: { width: size, height: size, channels: 3, background: { r: 50, g: 50, b: 50 } },
     })
-      .jpeg()
+      .jpeg({ quality: 85 })
       .toBuffer();
     placeholderCache.set(size, tile);
   }
   return tile;
 }
 
-/** Download one cover and shrink it straight to its final tile size (small JPEG). */
 async function buildTile(url: string | null, size: number): Promise<Buffer> {
   if (url) {
     try {
@@ -246,7 +224,6 @@ function fontFor(size: number): string {
   return `bold ${size}px "Courier New", "Noto Sans JP"`;
 }
 
-/** One canvas per ROW of 'under' labels (instead of one per album). */
 function renderUnderLabelRow(
   labels: string[],
   imageSize: number,
@@ -262,14 +239,13 @@ function renderUnderLabelRow(
   ctx.textBaseline = 'top';
   labels.forEach((text, i) => ctx.fillText(text, i * imageSize + imageSize / 2, 15));
   const buf = canvas.toBuffer('image/png');
-  canvas.width = 0; // release the native backing surface right away
+  canvas.width = 0;
   canvas.height = 0;
   return buf;
 }
 
-/** One canvas for the whole 'topster' panel (instead of a background + one per row). */
 function renderTopsterPanel(
-  albums: Album[],
+  albums: SlimAlbum[],
   gridWidth: number,
   gridHeight: number,
   panelWidth: number,
@@ -292,7 +268,7 @@ function renderTopsterPanel(
     const rowTop = row * imageSize;
     ctx.save();
     ctx.beginPath();
-    ctx.rect(0, rowTop, panelWidth, imageSize); // keep long rows from bleeding into the next
+    ctx.rect(0, rowTop, panelWidth, imageSize);
     ctx.clip();
     albums.slice(row * gridWidth, (row + 1) * gridWidth).forEach((album, i) => {
       const line = truncate(`${album.artist.name} - ${album.name}`, charLimit);
@@ -308,7 +284,7 @@ function renderTopsterPanel(
 }
 
 async function createChartImage(
-  albums: Album[],
+  albums: SlimAlbum[],
   gridWidth: number,
   gridHeight: number,
   displayStyle: string
@@ -326,19 +302,20 @@ async function createChartImage(
   const canvasWidth = gridPixelWidth + topsterTextWidth;
   const canvasHeight = (imageSize + underTextHeight) * gridHeight;
 
-  // Phase 1 (outside the render lock): bounded-parallel download + shrink to tiny JPEG tiles.
+  // Phase 1: Bounded-parallel download + shrink to tiny JPEG tiles
   const tiles: Buffer[] = new Array(albums.length);
   await mapPool(albums, COVER_FETCH_CONCURRENCY, async (album, i) => {
-    tiles[i] = await buildTile(getCoverUrl(album), imageSize);
+    tiles[i] = await buildTile(album.coverUrl, imageSize);
   });
 
-  // Phase 2 (serialized): composite, encode.
+  // Phase 2: Serialized across all chart commands via shared render lock
   return withRenderLock(async () => {
     const ops: OverlayOptions[] = albums.map((_, i) => ({
       input: tiles[i],
       left: (i % gridWidth) * imageSize,
       top: Math.floor(i / gridWidth) * (imageSize + underTextHeight),
     }));
+    tiles.length = 0;
 
     if (displayStyle === 'under') {
       for (let row = 0; row < gridHeight; row++) {
@@ -371,29 +348,39 @@ async function createChartImage(
       });
     }
 
-    const png = await sharp({
+    const base = sharp({
       create: {
         width: canvasWidth,
         height: canvasHeight,
-        channels: 4,
-        background: { r: 20, g: 20, b: 20, alpha: 1 },
+        channels: 3, // opaque RGB uses 25% less memory than RGBA
+        background: { r: 20, g: 20, b: 20 },
       },
-    })
-      .composite(ops)
-      .png({ compressionLevel: 6 })
+    }).composite(ops);
+
+    ops.length = 0;
+
+    // Encode grids > 9 tiles directly as high-quality JPEG to avoid large PNG zlib buffers
+    if (albums.length <= 9) {
+      const png = await base.png({ compressionLevel: 6 }).toBuffer();
+      if (png.length <= MAX_UPLOAD_BYTES) return { buffer: png, ext: 'png' as const };
+      const jpg = await sharp(png).jpeg({ quality: 88 }).toBuffer();
+      return { buffer: jpg, ext: 'jpg' as const };
+    }
+
+    const jpg = await base
+      .jpeg({ quality: 90, chromaSubsampling: '4:4:4' })
       .toBuffer();
 
-    if (png.length <= MAX_UPLOAD_BYTES) return { buffer: png, ext: 'png' as const };
+    if (jpg.length <= MAX_UPLOAD_BYTES) return { buffer: jpg, ext: 'jpg' as const };
 
-    // Rare: a very dense chart that PNG can't fit under Discord's cap.
-    const jpg = await sharp(png).jpeg({ quality: 88 }).toBuffer();
-    return { buffer: jpg, ext: 'jpg' as const };
+    const smallerJpg = await sharp(jpg).jpeg({ quality: 78 }).toBuffer();
+    return { buffer: smallerJpg, ext: 'jpg' as const };
   });
 }
 
 //#endregion
 
-//#region Shared builders (used by slash AND prefix)
+//#region Shared builders
 
 function parseSize(value: string): { w: number; h: number } | null {
   const m = /^(\d{1,2})x(\d{1,2})$/i.exec(value.trim());
@@ -418,16 +405,29 @@ async function buildUserChart(username: string, opts: ChartOptions): Promise<Cha
     };
   }
 
-  const dedup = new Map<string, Album>();
+  const dedup = new Map<string, SlimAlbum>();
   for (const album of rawAlbums) {
-    if (filterGreys && isGreyImage(album)) continue;
+    const coverUrl = extractCoverUrl(album);
+    if (filterGreys && !coverUrl) continue;
     const key = albumKey(album, filterRemastered);
     const existing = dedup.get(key);
-    if (!existing || isBetterVersion(existing, album)) dedup.set(key, album);
+    if (!existing) {
+      dedup.set(key, {
+        name: album.name,
+        artist: { name: album.artist.name },
+        coverUrl,
+        playcount: parseInt(String(album.playcount), 10) || 0,
+      });
+    } else if (isBetterVersion(existing.name, album.name)) {
+      existing.name = album.name;
+      if (coverUrl) existing.coverUrl = coverUrl;
+    }
   }
-  rawAlbums = []; // let the raw response be collected before we render
+  rawAlbums = [];
 
   const finalAlbums = Array.from(dedup.values()).slice(0, limit);
+  dedup.clear();
+
   if (finalAlbums.length < limit) {
     return {
       errorContent: `Could not find enough albums for \`${username}\` after filtering. Found ${finalAlbums.length}.`,
@@ -451,25 +451,30 @@ async function buildServerChart(opts: ChartOptions): Promise<ChartResult> {
     return { errorContent: 'No users have registered their Last.fm accounts yet.' };
   }
 
-  // Aggregate each user's response as it arrives, then drop it. Never hold every response at once.
-  const totals = new Map<string, Album & { playcount: number }>();
+  const totals = new Map<string, SlimAlbum>();
 
   await mapPool(usernames, LASTFM_FETCH_CONCURRENCY, async (username) => {
     try {
       const albums = await fetchTopAlbums(username, period, 200);
       for (const album of albums) {
-        if (filterGreys && isGreyImage(album)) continue;
+        const coverUrl = extractCoverUrl(album);
+        if (filterGreys && !coverUrl) continue;
         const key = albumKey(album, filterRemastered);
         const playCount = parseInt(String(album.playcount), 10) || 0;
         const existing = totals.get(key);
         if (existing) {
           existing.playcount += playCount;
-          if (isBetterVersion(existing, album)) {
+          if (isBetterVersion(existing.name, album.name)) {
             existing.name = album.name;
-            existing.image = album.image;
+            if (coverUrl) existing.coverUrl = coverUrl;
           }
         } else {
-          totals.set(key, { ...album, playcount: playCount });
+          totals.set(key, {
+            name: album.name,
+            artist: { name: album.artist.name },
+            coverUrl,
+            playcount: playCount,
+          });
         }
       }
     } catch (error) {
@@ -496,7 +501,7 @@ async function buildServerChart(opts: ChartOptions): Promise<ChartResult> {
   };
 }
 
-const BUSY_MESSAGE = '⏳ I\'m rendering a few charts right now — try again in a few seconds.';
+const BUSY_MESSAGE = "⏳ I'm rendering a few charts right now — try again in a few seconds.";
 
 //#endregion
 
@@ -640,7 +645,7 @@ export async function handleServerChart(interaction: APIChatInputApplicationComm
 
 //#region Prefix Commands (.chart, .serverchart)
 
-const USERNAME_RE = /^[A-Za-z][A-Za-z0-9_-]{1,14}$/; // Last.fm: 2–15 chars
+const USERNAME_RE = /^[A-Za-z][A-Za-z0-9_-]{1,14}$/;
 
 const PERIOD_ALIASES = new Map<string, string>([
   ['7d', '7day'], ['7day', '7day'], ['week', '7day'], ['w', '7day'],
@@ -680,7 +685,7 @@ function parsePrefixArgs(args: string[], allowUsername: boolean): ParsedPrefix {
   for (const raw of args) {
     const t = raw.toLowerCase();
 
-    if (/^<@!?\d+>$/.test(raw)) continue; // mentions are resolved by the caller
+    if (/^<@!?\d+>$/.test(raw)) continue;
 
     if (/^\d+x\d+$/.test(t)) {
       const size = parseSize(t);
@@ -710,7 +715,6 @@ function parsePrefixArgs(args: string[], allowUsername: boolean): ParsedPrefix {
   return { ok: true, opts, username };
 }
 
-/** Keep the "typing…" indicator alive while a long render runs. */
 function startTyping(message: Message): () => void {
   const channel = message.channel;
   if (!('sendTyping' in channel)) return () => {};

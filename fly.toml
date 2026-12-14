@@ -1,6 +1,7 @@
 app = "zorpheus-evil"
 primary_region = "iad"
-swap_size_mb = 512
+swap_size_mb = 128
+
 
 [build]
 
@@ -8,8 +9,10 @@ swap_size_mb = 512
   NODE_ENV = "production"
   PORT = "3000"
   DATABASE_URL = "file:/data/bot.db"
-  NODE_OPTIONS = "--max-old-space-size=384"
+  NODE_OPTIONS = "--max-old-space-size=224"
+  MALLOC_ARENA_MAX = "2"
 
+  
 [http_service]
   internal_port = 3000
   force_https = true

@@ -112,39 +112,66 @@ export async function addManualAlbumGenre(albumId: number, genreName: string, us
 //#region Remove Genres
 
 /**
- * Manually removes a genre from an album based on an album's integer ID.
+ * Recursively removes a genre from an album, its canonical root (if any),
+ * and all albums canonized underneath it at any depth.
  */
-export async function removeAlbumGenre(albumId: number, genreName: string) {
-    const normalizedGenre = genreName.toLowerCase();
+export async function removeAlbumGenre(albumId: number, genreName: string): Promise<boolean> {
+    const normalizedGenre = genreName.toLowerCase().trim();
 
     try {
-        // Find the album slug
+        // 1. Verify the album exists
         const albumRes = await db.execute({
-            sql: `SELECT slug FROM albums WHERE id = ?`,
+            sql: `SELECT id FROM albums WHERE id = ?`,
             args: [albumId]
         });
 
         if (albumRes.rows.length === 0) return false;
-        
-        const albumSlug = albumRes.rows[0].slug as string;
 
-        // Find the genre ID
+        // 2. Find the genre ID
         const genreRes = await db.execute({
             sql: `SELECT genreId FROM genres WHERE genreName = ?`,
             args: [normalizedGenre]
         });
 
         if (genreRes.rows.length === 0) return false; // Genre doesn't exist in DB at all
-        
+
         const genreId = genreRes.rows[0].genreId as number;
 
-        // Delete the relationship
+        // 3. Walk up to the canonical root (if albumId is an alias), then recursively
+        //    collect all descendant albums canonized underneath it, and delete by slug.
+        //    Using UNION (instead of UNION ALL) guards against accidental canonical cycles.
         const deleteRes = await db.execute({
-            sql: `DELETE FROM album_genres WHERE albumId = ? AND genreId = ?`,
-            args: [albumSlug, genreId]
+            sql: `
+                WITH RECURSIVE
+                    Ancestors(id, canonicalId) AS (
+                        SELECT id, canonicalId FROM albums WHERE id = ?
+                        UNION
+                        SELECT p.id, p.canonicalId
+                        FROM albums p
+                        JOIN Ancestors a ON p.id = a.canonicalId
+                    ),
+                    RootAlbum(id) AS (
+                        SELECT id FROM Ancestors WHERE canonicalId IS NULL
+                        UNION ALL
+                        SELECT ? WHERE NOT EXISTS (SELECT 1 FROM Ancestors WHERE canonicalId IS NULL)
+                        LIMIT 1
+                    ),
+                    FamilyTree(id, slug) AS (
+                        SELECT a.id, a.slug
+                        FROM albums a
+                        JOIN RootAlbum r ON a.id = r.id
+                        UNION
+                        SELECT child.id, child.slug
+                        FROM albums child
+                        JOIN FamilyTree ft ON child.canonicalId = ft.id
+                    )
+                DELETE FROM album_genres
+                WHERE genreId = ?
+                  AND albumId IN (SELECT slug FROM FamilyTree)
+            `,
+            args: [albumId, albumId, genreId]
         });
-        
-        // rowsAffected lets us know if it actually deleted anything
+
         return deleteRes.rowsAffected > 0;
     } catch (error) {
         console.error(`[DB Error] Failed to remove genre ${genreName} from album ID ${albumId}:`, error);
@@ -153,6 +180,8 @@ export async function removeAlbumGenre(albumId: number, genreName: string) {
 }
 
 //#endregion
+
+
 
 /**
  * Maps messy Last.fm tags to our strict taxonomy.

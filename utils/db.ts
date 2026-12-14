@@ -22,6 +22,7 @@ if (process.env.NODE_ENV !== 'production') {
   globalForDb.libsqlClient = db;
 }
 
+
 /**
  * Call once on server boot (not during `next build`) to enable WAL mode
  * and a busy timeout so concurrent reads/writes don't lock.

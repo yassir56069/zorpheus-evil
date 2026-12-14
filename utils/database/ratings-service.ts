@@ -1,5 +1,5 @@
 import { db } from '@/utils/db';
-import { generateSlug, invalidateCaches } from './album-service';
+import { generateSlug } from './album-service';
 import { recordFeaturedRating } from './feature-service';
 
 /**
@@ -19,11 +19,7 @@ export async function upsertRating(userId: string, albumId: string, score: numbe
         args: [userId, albumId, score]
     });
 
-    // Instantly invalidate the cache! The very next command run will trigger 
-    // a clean, full database recalculation so everything is perfectly up to date.
-    // await invalidateCaches().catch(e => 
-    //     console.error('[RATINGS] Cache invalidation failed:', e)
-    // );
+    // No cache to invalidate: rankings are computed live from the ratings table.
 
     // Fire-and-forget: award feature points if this album is currently featured.
     // recordFeaturedRating is a no-op when isFeatured !== 1.
@@ -79,9 +75,6 @@ export async function batchImportRatings(userId: string, records: Array<{
 
         await db.batch(statements, "write");
     }
-
-    // After a massive bulk import is entirely finished, invalidate once.
-    // await invalidateCaches();
 }
 
 //#region Profile Display
