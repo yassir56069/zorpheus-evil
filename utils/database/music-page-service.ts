@@ -1,5 +1,5 @@
 import { db } from '@/utils/db';
-import { ensureAlbumRankingsCache } from './album-service';
+import { buildAlbumSumsCTE, MIN_RATINGS_TO_RANK } from './album-service';
 import crypto from 'crypto';
 
 export interface MusicPageOptions {
@@ -63,25 +63,27 @@ export async function getMusicPageAlbums(options: MusicPageOptions, page: number
     const { genres, artists, titles, userId, minRating, sort = 'highest', actingUserId } = options;
     const offset = (page - 1) * limit;
 
-    await ensureAlbumRankingsCache();
-
-    const args: any[] = [];
+    // Rankings are computed live inside SQLite (same CTE as /top-albums), so scores match the other commands
+    // and only the LIMIT-ed rows ever reach Node.
+    const { cte, args } = buildAlbumSumsCTE({ minRatings: MIN_RATINGS_TO_RANK });
 
     let sql = `
+        ${cte}
         SELECT
             a.name, a.artistName, a.slug, a.coverArtUrl,
-            arc.ratingCount, arc.avgScore, arc.weightedScore, arc.mostRecentRating
-        FROM album_ranking_cache arc
-        JOIN albums a ON arc.slug = a.slug
+            s.ratingCount, s.avgScore, s.weightedScore, s.mostRecentRating
+        FROM AlbumSums s
+        JOIN albums a ON s.albumId = a.slug
         WHERE 1=1
     `;
 
-    // EXISTS instead of JOIN: an album matching several requested genres no longer shows up multiple times
+    // Any-of genre match on the canonical album or any of its aliases (EXISTS => no duplicate rows)
     if (genres && genres.length > 0) {
         sql += ` AND EXISTS (
-            SELECT 1 FROM album_genres ag
+            SELECT 1 FROM albums orig
+            JOIN album_genres ag ON ag.albumId = orig.slug
             JOIN genres g ON ag.genreId = g.genreId
-            WHERE ag.albumId = a.slug AND g.genreName IN (${genres.map(() => '?').join(', ')})
+            WHERE (orig.slug = a.slug OR orig.canonicalId = a.id) AND g.genreName IN (${genres.map(() => '?').join(', ')})
         )`;
         args.push(...genres.map(g => g.trim().toLowerCase()));
     }
@@ -119,14 +121,15 @@ export async function getMusicPageAlbums(options: MusicPageOptions, page: number
     }
 
     if (minRating) {
-        sql += ` AND arc.avgScore >= ?`;
+        sql += ` AND s.avgScore >= ?`;
         args.push(minRating * 2);
     }
 
+    // a.slug as final tiebreaker keeps OFFSET pagination stable between clicks
     sql += ` ORDER BY `;
-    if (sort === 'popular') sql += 'arc.ratingCount DESC, arc.weightedScore DESC';
-    else if (sort === 'recent') sql += 'arc.mostRecentRating DESC, arc.weightedScore DESC';
-    else sql += 'arc.weightedScore DESC, arc.ratingCount DESC';
+    if (sort === 'popular') sql += 's.ratingCount DESC, s.weightedScore DESC, a.slug ASC';
+    else if (sort === 'recent') sql += 's.mostRecentRating DESC, s.weightedScore DESC, a.slug ASC';
+    else sql += 's.weightedScore DESC, s.ratingCount DESC, a.slug ASC';
 
     sql += ` LIMIT ? OFFSET ?`;
     args.push(limit, offset);

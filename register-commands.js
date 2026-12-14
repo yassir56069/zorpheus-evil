@@ -17,6 +17,22 @@ const commands = [
   },
   //#endregion
 
+  //#region Help
+  {
+    name: 'help',
+    description: 'How Zorpheus works, plus every command and its options.',
+    options: [
+      {
+        name: 'public',
+        description: 'Show the help to everyone in the channel (default: only you can see it).',
+        type: 5, // BOOLEAN
+        required: false,
+      },
+    ],
+  },
+  //#endregion
+
+
   //#region Join
   {
     name: 'join',

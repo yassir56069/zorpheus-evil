@@ -54,6 +54,7 @@ import { handleImport } from '@/app/commands/import';
 import { handleJoin } from '@/app/commands/join';
 import { handleRegister } from '@/app/commands/register';
 import { handleMusicPage, handleMusicPageButton } from '@/app/commands/music-page';
+import { handleHelp, handleHelpButton } from '@/app/commands/help';
 
 export async function POST(req: Request) {
   const { isValid, interaction } = await verifyDiscordRequest(
@@ -74,6 +75,8 @@ export async function POST(req: Request) {
     const { name } = interaction.data;
 
     switch (name) {
+      case 'help':
+        return handleHelp(interaction as APIChatInputApplicationCommandInteraction);
       case 'ping':
         return handlePing(interaction as APIChatInputApplicationCommandInteraction);
       case 'join':
@@ -296,6 +299,10 @@ export async function POST(req: Request) {
     //#region Buttons
     if (componentInteraction.data.component_type === ComponentType.Button) {
       const buttonInteraction = componentInteraction as APIMessageComponentButtonInteraction;
+
+      if (customId.startsWith('help:')) {
+        return handleHelpButton(buttonInteraction);
+      }
 
       if (customId.startsWith('resync_fm_')) {
         return handleFmResync(buttonInteraction);

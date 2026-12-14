@@ -1,0 +1,223 @@
+{
+  "prefix": ".",
+  "slash": [
+    "help",
+    "ping",
+    "join",
+    "register",
+    "fm",
+    "cover",
+    "rc",
+    "chart",
+    "serverchart",
+    "top-chart",
+    "top-unrated",
+    "album",
+    "album-search",
+    "artist-search",
+    "rate",
+    "import",
+    "canonize-album",
+    "canonize-album-id",
+    "featured-album",
+    "feature-queue",
+    "feature-points",
+    "feature-tick",
+    "featured-chart",
+    "list-unrated",
+    "top-albums",
+    "donor-albums",
+    "user-ratings",
+    "profile",
+    "music-page"
+  ],
+  "prefixCommands": [
+    {
+      "aliases": [
+        "help",
+        "h"
+      ],
+      "handler": "handlePrefixHelp"
+    },
+    {
+      "aliases": [
+        "ping"
+      ],
+      "handler": "handlePrefixPing"
+    },
+    {
+      "aliases": [
+        "fm"
+      ],
+      "handler": "handlePrefixFm"
+    },
+    {
+      "aliases": [
+        "cover",
+        "co"
+      ],
+      "handler": "handlePrefixCover"
+    },
+    {
+      "aliases": [
+        "rc"
+      ],
+      "handler": "handlePrefixRc"
+    },
+    {
+      "aliases": [
+        "chart",
+        "ch"
+      ],
+      "handler": "handlePrefixChart"
+    },
+    {
+      "aliases": [
+        "serverchart",
+        "sc",
+        "sh"
+      ],
+      "handler": "handlePrefixServerChart"
+    },
+    {
+      "aliases": [
+        "topchart",
+        "tc"
+      ],
+      "handler": "handlePrefixTopChart"
+    },
+    {
+      "aliases": [
+        "topunrated",
+        "tu"
+      ],
+      "handler": "handlePrefixUnratedTopChart"
+    },
+    {
+      "aliases": [
+        "album",
+        "al"
+      ],
+      "handler": "handlePrefixAlbum"
+    },
+    {
+      "aliases": [
+        "albumsearch",
+        "as"
+      ],
+      "handler": "handlePrefixAlbumSearch"
+    },
+    {
+      "aliases": [
+        "artist",
+        "artistsearch",
+        "ar"
+      ],
+      "handler": "handlePrefixArtistSearch"
+    },
+    {
+      "aliases": [
+        "rate",
+        "r"
+      ],
+      "handler": "handlePrefixRate"
+    },
+    {
+      "aliases": [
+        "import",
+        "imp"
+      ],
+      "handler": "handlePrefixImport"
+    },
+    {
+      "aliases": [
+        "join",
+        "j"
+      ],
+      "handler": "handlePrefixJoin"
+    },
+    {
+      "aliases": [
+        "register",
+        "reg"
+      ],
+      "handler": "handlePrefixRegister"
+    },
+    {
+      "aliases": [
+        "featured",
+        "featuredalbum",
+        "fa"
+      ],
+      "handler": "handlePrefixFeaturedAlbum"
+    },
+    {
+      "aliases": [
+        "featurequeue",
+        "fq"
+      ],
+      "handler": "handlePrefixFeatureQueue"
+    },
+    {
+      "aliases": [
+        "featurepoints",
+        "fp"
+      ],
+      "handler": "handlePrefixFeaturePoints"
+    },
+    {
+      "aliases": [
+        "featuretick",
+        "ft"
+      ],
+      "handler": "handlePrefixFeatureTick"
+    },
+    {
+      "aliases": [
+        "featuredchart",
+        "fchart",
+        "fch"
+      ],
+      "handler": "handlePrefixFeaturedChart"
+    },
+    {
+      "aliases": [
+        "profile",
+        "prof",
+        "p"
+      ],
+      "handler": "handlePrefixProfile"
+    },
+    {
+      "aliases": [
+        "listunrated",
+        "unrated",
+        "lu"
+      ],
+      "handler": "handlePrefixListUnrated"
+    },
+    {
+      "aliases": [
+        "topalbums",
+        "top",
+        "ta"
+      ],
+      "handler": "handlePrefixTopAlbums"
+    },
+    {
+      "aliases": [
+        "donoralbums",
+        "donors",
+        "da"
+      ],
+      "handler": "handlePrefixDonorAlbums"
+    },
+    {
+      "aliases": [
+        "userratings",
+        "ur"
+      ],
+      "handler": "handlePrefixUserRatingsSearch"
+    }
+  ]
+}

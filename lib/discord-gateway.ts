@@ -27,6 +27,7 @@ import { handlePrefixProfile } from '@/app/commands/profile';
 import { handlePrefixUserRatingsSearch } from '@/app/commands/user-ratings';
 import { handlePrefixFeaturedChart } from '@/app/commands/featured-chart';
 import { handlePrefixRc } from '@/app/commands/rc';
+import { handlePrefixHelp } from '@/app/commands/help';
 
 const PREFIX = '.';
 
@@ -142,6 +143,16 @@ export async function startDiscordGateway() {
     const command = args.shift()?.toLowerCase();
 
     switch (command) {
+      case 'help':
+      case 'h':
+        try {
+          await handlePrefixHelp(message, args);
+        } catch (err) {
+          console.error('[Prefix .help Error]', err);
+        }
+        break;
+
+
       case 'ping':
         try {
           await handlePrefixPing(message);

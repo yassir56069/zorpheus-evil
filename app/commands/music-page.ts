@@ -252,21 +252,40 @@ async function processButton(interaction: APIMessageComponentButtonInteraction, 
     }
 }
 
-export function handleMusicPage(
+/**
+ * Acks the interaction through Discord's REST callback and WAITS for it to land before any work starts.
+ * Returning the deferred response from the route isn't enough here: libsql's local file client runs
+ * queries synchronously, so the DB work kicked off right after waitUntil() can hog the event loop and
+ * delay the HTTP response past Discord's 3s limit.
+ */
+async function ackInteraction(
+    interaction: { id: string; token: string },
+    type: InteractionResponseType.DeferredChannelMessageWithSource | InteractionResponseType.DeferredMessageUpdate
+) {
+    await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type }),
+    });
+}
+
+export async function handleMusicPage(
     interaction: APIChatInputApplicationCommandInteraction,
     waitUntil: (promise: Promise<any>) => void
 ) {
+    await ackInteraction(interaction, InteractionResponseType.DeferredChannelMessageWithSource);
     waitUntil(processCommand(interaction));
-    return NextResponse.json({ type: InteractionResponseType.DeferredChannelMessageWithSource });
+    return new NextResponse(null, { status: 204 });
 }
 
-export function handleMusicPageButton(
+export async function handleMusicPageButton(
     interaction: APIMessageComponentButtonInteraction,
     waitUntil: (promise: Promise<any>) => void
 ) {
     const [, sessionId, pageStr] = interaction.data.custom_id.split(':');
     const page = parseInt(pageStr, 10);
 
+    await ackInteraction(interaction, InteractionResponseType.DeferredMessageUpdate);
     waitUntil(processButton(interaction, sessionId, page));
-    return NextResponse.json({ type: InteractionResponseType.DeferredMessageUpdate });
+    return new NextResponse(null, { status: 204 });
 }

@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "gen:commands": "node scripts/generate-command-manifest.mjs",
+    "predev": "npm run gen:commands",
+    "prebuild": "npm run gen:commands"
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",
