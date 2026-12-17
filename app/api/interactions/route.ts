@@ -11,7 +11,10 @@ import {
 } from 'discord-api-types/v10';
 import { verifyDiscordRequest } from '@/utils/verify-discord-request';
 import { waitUntil } from '@/utils/background';
-
+import {
+  handleCountdown,
+  handleCountdownInteraction,
+} from '@/app/commands/countdown';
 // Command handlers
 import {
   handleProfile,
@@ -139,6 +142,8 @@ export async function POST(req: Request) {
         return handleProfile(interaction as APIChatInputApplicationCommandInteraction);
       case 'music-page':
         return handleMusicPage(interaction as APIChatInputApplicationCommandInteraction, waitUntil);
+      case 'countdown':
+        return handleCountdown(interaction as APIChatInputApplicationCommandInteraction);
       default:
         return new NextResponse('Unknown command', { status: 400 });
     }

@@ -22,7 +22,39 @@ const CARD_WIDTH = 800;
 const CARD_HEIGHT = 140;
 const COVER_SIZE = 120;
 const PAGE_SIZE = 5;
-const MAX_COVER_BYTES = 5 * 1024 * 1024;
+const MAX_COVER_BYTES = 3 * 1024 * 1024;
+// Worst-case decode is ~4 bytes/pixel, so 12MP caps a single decode at roughly 48MB
+const MAX_COVER_PIXELS = 12_000_000;
+// Refuse to start a render if the process is already this close to the 512mb machine limit.
+// Native memory (sharp/cairo/sqlite) isn't covered by --max-old-space-size, so watch RSS instead.
+const MEMORY_GUARD_BYTES = Number(process.env.MUSIC_PAGE_MAX_RSS_MB ?? 380) * 1024 * 1024;
+
+const mb = (n: number) => `${(n / 1024 / 1024).toFixed(0)}MB`;
+function logMem(label: string) {
+    if (process.env.MUSIC_PAGE_MEM_LOG !== '1') return;
+    const m = process.memoryUsage();
+    console.log(`[MUSIC PAGE][mem] ${label} rss=${mb(m.rss)} heapUsed=${mb(m.heapUsed)} external=${mb(m.external)} arrayBuffers=${mb(m.arrayBuffers)}`);
+}
+
+// --- TEMPORARY DIAGNOSTICS: remove once the freeze is understood ---
+function trace(label: string, t0: number) {
+    console.log(`[MUSIC PAGE][trace] +${(performance.now() - t0).toFixed(0)}ms ${label}`);
+}
+
+let lagMonitorStarted = false;
+/** Logs whenever the event loop was blocked for >1s (a sync native call, e.g. sqlite/canvas, hogging the thread). */
+function startLagMonitor() {
+    if (lagMonitorStarted) return;
+    lagMonitorStarted = true;
+    let last = performance.now();
+    setInterval(() => {
+        const now = performance.now();
+        const lag = now - last - 500;
+        last = now;
+        if (lag > 1000) console.warn(`[EVENT LOOP] blocked for ~${lag.toFixed(0)}ms`);
+    }, 500).unref();
+}
+// --- end diagnostics ---
 
 function roundRect(ctx: any, x: number, y: number, width: number, height: number, radius: number) {
     ctx.beginPath();
@@ -38,6 +70,27 @@ function roundRect(ctx: any, x: number, y: number, width: number, height: number
     ctx.closePath();
 }
 
+/** Reads a response body but bails out as soon as it exceeds maxBytes (content-length can be missing or lie). */
+async function readCapped(res: Response, maxBytes: number): Promise<Buffer | null> {
+    const declared = Number(res.headers.get('content-length') ?? 0);
+    if (declared > maxBytes || !res.body) return null;
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > maxBytes) {
+            await reader.cancel();
+            return null;
+        }
+        chunks.push(value);
+    }
+    return Buffer.concat(chunks, total);
+}
+
 /**
  * Downloads a cover and shrinks it to 120x120 immediately, so the full-size image
  * never lives in memory longer than this function call. Returns null on any failure.
@@ -48,14 +101,11 @@ async function loadCover(url?: string | null): Promise<Image | null> {
         const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
         if (!res.ok) return null;
 
-        const declared = Number(res.headers.get('content-length') ?? 0);
-        if (declared > MAX_COVER_BYTES) return null;
+        const input = await readCapped(res, MAX_COVER_BYTES);
+        if (!input) return null;
 
-        const input = Buffer.from(await res.arrayBuffer());
-        if (input.length > MAX_COVER_BYTES) return null;
-
-        // sharp uses shrink-on-load for JPEGs, so big covers are never fully decoded
-        const small = await sharp(input, { limitInputPixels: 50_000_000, failOn: 'none' })
+        // JPEGs use shrink-on-load; sequentialRead streams PNG/WebP rows instead of decoding the whole bitmap at once
+        const small = await sharp(input, { limitInputPixels: MAX_COVER_PIXELS, failOn: 'none', sequentialRead: true })
             .resize(COVER_SIZE, COVER_SIZE, { fit: 'cover' })
             .png()
             .toBuffer();
@@ -73,10 +123,12 @@ async function loadCover(url?: string | null): Promise<Image | null> {
 export async function createMusicPageImage(albums: any[], page: number, limit: number): Promise<Buffer> {
     const canvas = createCanvas(CARD_WIDTH, Math.max(albums.length, 1) * CARD_HEIGHT);
     const ctx = canvas.getContext('2d');
+    const t0 = performance.now();
 
     for (let index = 0; index < albums.length; index++) {
         const album = albums[index];
         const cover = await loadCover(album.coverArtUrl);
+        trace(`render: cover ${index + 1}/${albums.length} ${cover ? 'ok' : 'fallback'}`, t0);
 
         ctx.save();
         ctx.translate(0, index * CARD_HEIGHT);
@@ -136,7 +188,13 @@ export async function createMusicPageImage(albums: any[], page: number, limit: n
         ctx.restore();
     }
 
-    return canvas.toBuffer('image/png');
+    trace('render: drawn, encoding png', t0);
+    const png = canvas.toBuffer('image/png');
+    trace(`render: png encoded ${(png.length / 1024).toFixed(0)}KB`, t0);
+    // Setting the size to 0 releases the native cairo surface now instead of waiting for GC
+    canvas.width = 0;
+    canvas.height = 0;
+    return png;
 }
 
 async function updateResponse(appId: string, token: string, data: any) {
@@ -149,7 +207,13 @@ async function updateResponse(appId: string, token: string, data: any) {
 
 async function sendMusicPageResponse(appId: string, token: string, sessionId: string, page: number, params: MusicPageOptions) {
     // Fetch one extra row to know whether a next page exists
+    const t0 = performance.now();
+    startLagMonitor();
+    trace(`page ${page} start`, t0);
+    logMem(`page ${page} start`);
     const albums = await getMusicPageAlbums(params, page, PAGE_SIZE + 1);
+    logMem(`page ${page} after query`);
+    trace(`query done, ${albums.length} rows`, t0);
 
     if (albums.length === 0) {
         await updateResponse(appId, token, { content: `No albums found for your query parameters on page ${page}.`, components: [] });
@@ -159,7 +223,14 @@ async function sendMusicPageResponse(appId: string, token: string, sessionId: st
     const hasNext = albums.length > PAGE_SIZE;
     const pageAlbums = albums.slice(0, PAGE_SIZE);
 
+    if (process.memoryUsage().rss > MEMORY_GUARD_BYTES) {
+        console.warn(`[MUSIC PAGE] Skipping render, rss=${mb(process.memoryUsage().rss)} is over the guard`);
+        throw new ChartBusyError();
+    }
+
     const imageBuffer = await withRenderLock(() => createMusicPageImage(pageAlbums, page, PAGE_SIZE));
+    logMem(`page ${page} after render`);
+    trace('render done', t0);
 
     const formData = new FormData();
     formData.append('file', new Blob([new Uint8Array(imageBuffer)], { type: 'image/png' }), 'music-page.png');
@@ -192,10 +263,12 @@ async function sendMusicPageResponse(appId: string, token: string, sessionId: st
         attachments: [], // drop the previous page's image; the new upload is added on top
     }));
 
-    await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+    const res = await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
         method: 'PATCH',
         body: formData,
     });
+    if (!res.ok) console.error('[MUSIC PAGE] Discord PATCH failed:', res.status, await res.text());
+    trace(`discord PATCH ${res.status}`, t0);
 }
 
 const BUSY_MESSAGE = '⏳ The bot is busy rendering other images right now. Please try again in a moment.';
@@ -262,18 +335,21 @@ async function ackInteraction(
     interaction: { id: string; token: string },
     type: InteractionResponseType.DeferredChannelMessageWithSource | InteractionResponseType.DeferredMessageUpdate
 ) {
-    await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+    const res = await fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ type }),
     });
+    if (!res.ok) console.error('[MUSIC PAGE] Ack failed:', res.status, await res.text());
 }
 
 export async function handleMusicPage(
     interaction: APIChatInputApplicationCommandInteraction,
     waitUntil: (promise: Promise<any>) => void
 ) {
+    const t0 = performance.now();
     await ackInteraction(interaction, InteractionResponseType.DeferredChannelMessageWithSource);
+    trace('slash command acked', t0);
     waitUntil(processCommand(interaction));
     return new NextResponse(null, { status: 204 });
 }
@@ -285,7 +361,9 @@ export async function handleMusicPageButton(
     const [, sessionId, pageStr] = interaction.data.custom_id.split(':');
     const page = parseInt(pageStr, 10);
 
+    const t0 = performance.now();
     await ackInteraction(interaction, InteractionResponseType.DeferredMessageUpdate);
+    trace('button acked', t0);
     waitUntil(processButton(interaction, sessionId, page));
     return new NextResponse(null, { status: 204 });
 }

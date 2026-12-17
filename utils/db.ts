@@ -31,5 +31,9 @@ export async function initLocalDb(): Promise<void> {
   if (globalForDb.dbInitialized) return;
   await db.execute('PRAGMA journal_mode = WAL;');
   await db.execute('PRAGMA busy_timeout = 5000;');
+  await db.execute('PRAGMA temp_store = FILE;');        // sort/group spill goes to disk, not RAM
+  await db.execute('PRAGMA cache_size = -4000;');       // ~4MB page cache
+  await db.execute('PRAGMA mmap_size = 0;');
+  await db.execute('PRAGMA soft_heap_limit = 33554432;'); // ~32MB advisory cap
   globalForDb.dbInitialized = true;
 }

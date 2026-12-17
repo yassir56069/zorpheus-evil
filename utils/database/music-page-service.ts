@@ -59,6 +59,12 @@ export async function getMusicPageSession(sessionId: string): Promise<MusicPageO
     return null;
 }
 
+/**
+ * NOTE: libsql's local `file:` client executes queries synchronously, so a slow query freezes the WHOLE
+ * process (HTTP server, gateway, health check) until it finishes. Every filter below is therefore written as an
+ * UNCORRELATED `IN (subquery)`: SQLite evaluates each one once and probes an ephemeral index, instead of re-running
+ * a correlated EXISTS scan for every ranked album.
+ */
 export async function getMusicPageAlbums(options: MusicPageOptions, page: number, limit: number) {
     const { genres, artists, titles, userId, minRating, sort = 'highest', actingUserId } = options;
     const offset = (page - 1) * limit;
@@ -77,46 +83,54 @@ export async function getMusicPageAlbums(options: MusicPageOptions, page: number
         WHERE 1=1
     `;
 
-    // Any-of genre match on the canonical album or any of its aliases (EXISTS => no duplicate rows)
+    // An album row `o` (canonical or alias) maps to its canonical slug via COALESCE(c.slug, o.slug)
     if (genres && genres.length > 0) {
-        sql += ` AND EXISTS (
-            SELECT 1 FROM albums orig
-            JOIN album_genres ag ON ag.albumId = orig.slug
-            JOIN genres g ON ag.genreId = g.genreId
-            WHERE (orig.slug = a.slug OR orig.canonicalId = a.id) AND g.genreName IN (${genres.map(() => '?').join(', ')})
+        sql += ` AND a.slug IN (
+            SELECT COALESCE(c.slug, o.slug)
+            FROM albums o
+            LEFT JOIN albums c ON o.canonicalId = c.id
+            JOIN album_genres ag ON ag.albumId = o.slug
+            JOIN genres g ON g.genreId = ag.genreId
+            WHERE g.genreName IN (${genres.map(() => '?').join(', ')})
         )`;
         args.push(...genres.map(g => g.trim().toLowerCase()));
     }
 
     if (artists && artists.length > 0) {
-        sql += ` AND EXISTS (
-            SELECT 1 FROM albums orig
-            WHERE (orig.slug = a.slug OR orig.canonicalId = a.id) AND (${artists.map(() => 'orig.artistName LIKE ?').join(' OR ')})
+        sql += ` AND a.slug IN (
+            SELECT COALESCE(c.slug, o.slug)
+            FROM albums o
+            LEFT JOIN albums c ON o.canonicalId = c.id
+            WHERE ${artists.map(() => 'o.artistName LIKE ?').join(' OR ')}
         )`;
         artists.forEach(a => args.push(`%${a.trim()}%`));
     }
 
     if (titles && titles.length > 0) {
-        sql += ` AND EXISTS (
-            SELECT 1 FROM albums orig
-            WHERE (orig.slug = a.slug OR orig.canonicalId = a.id) AND (${titles.map(() => 'orig.name LIKE ?').join(' OR ')})
+        sql += ` AND a.slug IN (
+            SELECT COALESCE(c.slug, o.slug)
+            FROM albums o
+            LEFT JOIN albums c ON o.canonicalId = c.id
+            WHERE ${titles.map(() => 'o.name LIKE ?').join(' OR ')}
         )`;
         titles.forEach(t => args.push(`%${t.trim()}%`));
     }
 
+    // Canonical slugs of every album a given user has rated (aliases folded into their canonical album)
+    const ratedBy = `
+        SELECT COALESCE(c.slug, o.slug)
+        FROM ratings r
+        JOIN albums o ON r.albumId = o.slug
+        LEFT JOIN albums c ON o.canonicalId = c.id
+        WHERE r.userId = ?`;
+
     if (sort === 'unrated') {
-        sql += ` AND NOT EXISTS (
-            SELECT 1 FROM ratings r LEFT JOIN albums c ON r.albumId = c.slug
-            WHERE r.userId = ? AND (r.albumId = a.slug OR c.canonicalId = a.id)
-        )`;
+        sql += ` AND a.slug NOT IN (${ratedBy})`;
         args.push(actingUserId);
     }
 
     if (userId) {
-        sql += ` AND EXISTS (
-            SELECT 1 FROM ratings r LEFT JOIN albums c ON r.albumId = c.slug
-            WHERE r.userId = ? AND (r.albumId = a.slug OR c.canonicalId = a.id)
-        )`;
+        sql += ` AND a.slug IN (${ratedBy})`;
         args.push(userId);
     }
 
@@ -134,6 +148,13 @@ export async function getMusicPageAlbums(options: MusicPageOptions, page: number
     sql += ` LIMIT ? OFFSET ?`;
     args.push(limit, offset);
 
+    const started = performance.now();
     const result = await db.execute({ sql, args });
+    const elapsed = performance.now() - started;
+    if (elapsed > 300) {
+        // While this runs the event loop is blocked, so anything over ~1s can fail Fly's health check
+        console.warn(`[MUSIC PAGE] Slow query: ${elapsed.toFixed(0)}ms (sort=${sort}, page=${page}, genres=${genres?.length ?? 0}, artists=${artists?.length ?? 0}, titles=${titles?.length ?? 0}, userFilter=${!!userId}, minRating=${minRating ?? '-'})`);
+    }
+
     return result.rows as any[];
 }

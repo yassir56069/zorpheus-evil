@@ -28,6 +28,7 @@ import { handlePrefixUserRatingsSearch } from '@/app/commands/user-ratings';
 import { handlePrefixFeaturedChart } from '@/app/commands/featured-chart';
 import { handlePrefixRc } from '@/app/commands/rc';
 import { handlePrefixHelp } from '@/app/commands/help';
+import { handlePrefixCountdown } from '@/app/commands/countdown';
 
 const PREFIX = '.';
 
@@ -391,6 +392,15 @@ export async function startDiscordGateway() {
         break;
 
       //#endregion
+
+      case 'countdown':
+      case 'cd':
+        try {
+          await handlePrefixCountdown(message);
+        } catch (err) {
+          console.error('[Prefix .countdown Error]', err);
+        }
+        break;
     }
   });
 
