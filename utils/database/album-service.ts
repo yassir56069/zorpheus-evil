@@ -48,11 +48,17 @@ export interface UserRatingSearchResult {
 //#region Live Ranking Helpers
 
 /**
- * Global average rating, computed inline by SQLite (one aggregate scan, no rows
- * returned to JS, nothing stored). Falls back to 7.0 when there are no ratings.
- * Used as the prior in the Bayesian weighted score.
+ * Global average of the *adjusted* scores (each rating mapped through the user's
+ * user_score_map; falls back to the raw score when a user has no map yet).
+ * Computed inline by SQLite, nothing stored. Falls back to 6.0 (3.0 stars) when
+ * there are no ratings. Used as the prior in the Bayesian weighted score.
  */
-export const GLOBAL_AVG_SQL = `COALESCE((SELECT AVG(score) FROM ratings WHERE score > 0), 7.0)`;
+export const GLOBAL_AVG_SQL = `COALESCE((
+        SELECT AVG(COALESCE(m.weighted, r.score))
+        FROM ratings r
+        LEFT JOIN user_score_map m ON m.userId = r.userId AND m.score = r.score
+        WHERE r.score > 0
+    ), 6.0)`;
 
 /**
  * Ranked CTE: assigns a server rank to every album with at least N ratings.
@@ -127,13 +133,14 @@ export function buildAlbumSumsCTE({ days, genre, minRatings }: AlbumSumsOptions)
         ),
         AlbumSums AS (
             SELECT 
-                albumId,
-                COUNT(userId) as ratingCount,
-                AVG(score) as avgScore,
-                (SUM(score) + (${min} * ${GLOBAL_AVG_SQL})) / (COUNT(userId) + ${min}) as weightedScore,
-                MAX(lastRated) as mostRecentRating
-            FROM CombinedRatings
-            GROUP BY albumId
+                cr.albumId as albumId,
+                COUNT(cr.userId) as ratingCount,
+                AVG(COALESCE(m.weighted, cr.score)) as avgScore,
+                (SUM(COALESCE(m.weighted, cr.score)) + (${min} * ${GLOBAL_AVG_SQL})) / (COUNT(cr.userId) + ${min}) as weightedScore,
+                MAX(cr.lastRated) as mostRecentRating
+            FROM CombinedRatings cr
+            LEFT JOIN user_score_map m ON m.userId = cr.userId AND m.score = cr.score
+            GROUP BY cr.albumId
         )
     `;
 
@@ -340,9 +347,10 @@ export async function getArtistAlbums(artistName: string): Promise<ArtistAlbumSt
             SELECT 
                 ar.albumId,
                 COUNT(ar.userId) as ratingCount,
-                AVG(ar.score) as avgScore,
-                (SUM(ar.score) + (${MIN_RATINGS_TO_RANK} * ${GLOBAL_AVG_SQL})) / (COUNT(ar.userId) + ${MIN_RATINGS_TO_RANK}) as weightedScore
+                AVG(COALESCE(m.weighted, ar.score)) as avgScore,
+                (SUM(COALESCE(m.weighted, ar.score)) + (${MIN_RATINGS_TO_RANK} * ${GLOBAL_AVG_SQL})) / (COUNT(ar.userId) + ${MIN_RATINGS_TO_RANK}) as weightedScore
             FROM ArtistRatings ar
+            LEFT JOIN user_score_map m ON m.userId = ar.userId AND m.score = ar.score
             GROUP BY ar.albumId
         )
         SELECT 
