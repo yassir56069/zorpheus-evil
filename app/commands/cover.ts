@@ -15,14 +15,19 @@ import { generateSlug, syncAlbumCover } from '@/utils/database/album-service';
 import { getUserLastFM } from '@/utils/database/user-service';
 import { linkAlbumGenres } from '@/utils/database/genre-service';
 import { waitUntil } from '@/utils/background';
+import { resolvePlaceholder, type PlaceholderImage } from '@/utils/database/placeholder-service';
 
 const LASTFM_RED_ICON = 'https://www.last.fm/static/images/lastfm_avatar_twitter.52a5d69a85ac.png';
 const SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB cap for 512MB VM + Discord limits
+const MAX_COLOR_SAMPLE_BYTES = 2 * 1024 * 1024; // 2 MB cap for Vibrant color extraction
+const FETCH_TIMEOUT_MS = 8000;
 
 // --- Types ---
 
 interface CoverImage {
   url: string;
+  colorUrl: string;
   source: 'iTunes' | 'MusicBrainz' | 'Last.fm';
   color: number | null;
 }
@@ -79,22 +84,95 @@ async function isValidImageUrl(url: string | null | undefined, timeout = 2500): 
   if (!url) return false;
   if (url.includes('2a96cbd8b46e442fc41c2b86b821562f')) return false;
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeout);
-
   try {
-    const response = await fetch(url, { method: 'HEAD', signal: controller.signal });
-    clearTimeout(timeoutId);
-    return response.ok;
+    const response = await fetch(url, {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (!response.ok) return false;
+
+    const contentType = response.headers.get('content-type');
+    if (contentType && !contentType.startsWith('image/')) return false;
+
+    const contentLength = Number(response.headers.get('content-length') || '0');
+    if (contentLength > MAX_IMAGE_BYTES) return false;
+
+    return true;
   } catch {
-    clearTimeout(timeoutId);
     return false;
+  }
+}
+
+async function fetchImageBytes(
+  url: string,
+  maxBytes = MAX_IMAGE_BYTES,
+  timeoutMs = FETCH_TIMEOUT_MS
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+
+    const contentType = response.headers.get('content-type');
+    if (contentType && !contentType.startsWith('image/')) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+
+    const contentLength = Number(response.headers.get('content-length') || '0');
+    if (contentLength > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+
+    if (!response.body) {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      return buf.byteLength <= maxBytes ? buf : null;
+    }
+
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    } catch {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+
+    const result = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      result.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return result;
+  } catch {
+    return null;
   }
 }
 
 async function getDominantColor(imageUrl: string): Promise<number | null> {
   try {
-    const palette = await Vibrant.from(imageUrl).getPalette();
+    const bytes = await fetchImageBytes(imageUrl, MAX_COLOR_SAMPLE_BYTES, 5000);
+    if (!bytes) return null;
+
+    const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const palette = await Vibrant.from(buffer).getPalette();
     const vibrantSwatch = palette.Vibrant || palette.Muted || palette.LightVibrant;
     if (vibrantSwatch?.hex) {
       return parseInt(vibrantSwatch.hex.substring(1), 16);
@@ -105,7 +183,25 @@ async function getDominantColor(imageUrl: string): Promise<number | null> {
   return null;
 }
 
+async function ensureCoverColor(cover: CoverImage): Promise<number | null> {
+  if (cover.color !== null) return cover.color;
+  cover.color = await getDominantColor(cover.colorUrl);
+  return cover.color;
+}
+
 // --- Fetching Logic ---
+
+interface CAAImage {
+  front?: boolean;
+  image?: string;
+  thumbnails?: {
+    '250'?: string;
+    '500'?: string;
+    '1200'?: string;
+    small?: string;
+    large?: string;
+  };
+}
 
 async function fetchFromMusicBrainz(artist: string, album: string): Promise<CoverImage | null> {
   const userAgent = process.env.MUSICBRAINZ_USER_AGENT;
@@ -113,22 +209,40 @@ async function fetchFromMusicBrainz(artist: string, album: string): Promise<Cove
 
   try {
     const musicBrainzUrl = `https://musicbrainz.org/ws/2/release/?query=release:${encodeURIComponent(album)}%20AND%20artist:${encodeURIComponent(artist)}&fmt=json`;
-    const mbResponse = await fetch(musicBrainzUrl, { headers: { 'User-Agent': userAgent } });
+    const mbResponse = await fetch(musicBrainzUrl, {
+      headers: { 'User-Agent': userAgent },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
     if (!mbResponse.ok) return null;
 
     const mbData = await mbResponse.json();
     const releaseId = mbData.releases?.[0]?.id;
     if (!releaseId) return null;
 
-    const caResponse = await fetch(`https://coverartarchive.org/release/${releaseId}`);
+    const caResponse = await fetch(`https://coverartarchive.org/release/${releaseId}`, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
     if (!caResponse.ok) return null;
 
     const caData = await caResponse.json();
-    const frontImage = caData.images?.find((img: { front: boolean }) => img.front);
+    const frontImage: CAAImage | undefined = caData.images?.find((img: CAAImage) => img.front);
+    if (!frontImage) return null;
 
-    if (frontImage?.image && (await isValidImageUrl(frontImage.image))) {
-      const color = await getDominantColor(frontImage.image);
-      return { url: frontImage.image, source: 'MusicBrainz', color };
+    // Prefer bounded Cover Art Archive thumbnails over raw unresized scans
+    const displayUrl =
+      frontImage.thumbnails?.['1200'] ||
+      frontImage.thumbnails?.large ||
+      frontImage.thumbnails?.['500'] ||
+      frontImage.image;
+
+    const colorUrl =
+      frontImage.thumbnails?.['250'] ||
+      frontImage.thumbnails?.small ||
+      frontImage.thumbnails?.['500'] ||
+      displayUrl;
+
+    if (displayUrl && colorUrl && (await isValidImageUrl(displayUrl))) {
+      return { url: displayUrl, colorUrl, source: 'MusicBrainz', color: null };
     }
   } catch (e) {
     console.error('MB Error', e);
@@ -140,15 +254,20 @@ async function fetchFromITunes(artist: string, album: string): Promise<CoverImag
   try {
     const searchTerm = `${artist} ${album}`;
     const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(searchTerm)}&entity=album&limit=1`;
-    const response = await fetch(itunesUrl);
+    const response = await fetch(itunesUrl, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+
     const data = await response.json();
 
     if (data.resultCount > 0) {
-      const bestMatch = data.results[0];
-      const highResUrl = bestMatch.artworkUrl100.replace('100x100', '1000x1000');
+      const thumbUrl: string | undefined = data.results[0]?.artworkUrl100;
+      if (!thumbUrl) return null;
+
+      const highResUrl = thumbUrl.replace('100x100', '1000x1000');
       if (await isValidImageUrl(highResUrl)) {
-        const color = await getDominantColor(highResUrl);
-        return { url: highResUrl, source: 'iTunes', color };
+        return { url: highResUrl, colorUrl: thumbUrl, source: 'iTunes', color: null };
       }
     }
   } catch (e) {
@@ -161,8 +280,7 @@ async function processLastFmUrl(url: string | null): Promise<CoverImage | null> 
   if (!url) return null;
   const highResUrl = url.replace(/\/\d+x\d+\//, '/1000x1000/');
   if (await isValidImageUrl(highResUrl)) {
-    const color = await getDominantColor(highResUrl);
-    return { url: highResUrl, source: 'Last.fm', color };
+    return { url: highResUrl, colorUrl: url, source: 'Last.fm', color: null };
   }
   return null;
 }
@@ -198,7 +316,8 @@ async function fetchAlbumTags(artist: string, album: string): Promise<string[]> 
 
   try {
     const url = `https://ws.audioscrobbler.com/2.0/?method=album.getinfo&api_key=${apiKey}&artist=${encodeURIComponent(artist)}&album=${encodeURIComponent(album)}&format=json`;
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    if (!response.ok) return [];
     const data = await response.json();
 
     if (data.album?.tags?.tag) {
@@ -253,43 +372,55 @@ async function sendFinalResponse(
   token: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   embedData: any,
-  coverImage: CoverImage,
+  coverImage: CoverImage | PlaceholderImage,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   components: any[]
 ) {
   try {
-    const imageResponse = await fetch(coverImage.url);
+    let imageBytes: Uint8Array<ArrayBuffer>;
+    let filename = 'cover.png';
 
-    if (!imageResponse.ok) {
-      console.error(`Failed to download image from ${coverImage.url}`);
-      await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
-        method: 'PATCH',
-        body: JSON.stringify({ embeds: [embedData], components: [] }),
-        headers: { 'Content-Type': 'application/json' },
-      });
-      return;
-    }
-
-    const imageBuffer = await imageResponse.arrayBuffer();
-    const formData = new FormData();
-
-    embedData.footer = {
-      ...embedData.footer,
-      text: `${embedData.footer.text} • Source: ${coverImage.source}`,
+    const footerEmbed = {
+      ...embedData,
+      footer: {
+        ...embedData.footer,
+        text: `${embedData.footer.text} • Source: ${coverImage.source}`,
+      },
     };
 
+    if ('buffer' in coverImage) {
+      // Placeholder: bytes come straight from the DB, no download needed
+      imageBytes = new Uint8Array(coverImage.buffer);
+      filename = `cover.${coverImage.filename.split('.').pop() ?? 'png'}`;
+    } else {
+      const downloaded = await fetchImageBytes(coverImage.url);
+
+      if (!downloaded) {
+        console.error(`Failed to download image from ${coverImage.url}`);
+        await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+          method: 'PATCH',
+          body: JSON.stringify({ embeds: [footerEmbed], components }),
+          headers: { 'Content-Type': 'application/json' },
+        });
+        return;
+      }
+      imageBytes = downloaded;
+    }
+
+    const formData = new FormData();
+
     const payload = {
-      embeds: [embedData],
+      embeds: [footerEmbed],
       components,
-      attachments: [{ id: 0, filename: 'cover.png' }],
+      attachments: [{ id: 0, filename }],
     };
 
     formData.append('payload_json', JSON.stringify(payload));
-    formData.append('files[0]', new Blob([imageBuffer]), 'cover.png');
+    formData.append('files[0]', new Blob([imageBytes]), filename);
 
     const response = await fetch(
       `https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`,
-      { method: 'PATCH', body: formData }
+      { method: 'PATCH', body: formData, signal: AbortSignal.timeout(15000) }
     );
 
     if (!response.ok) {
@@ -314,9 +445,22 @@ async function prepareCoverData(params: {
   const covers = await collectAllCovers(artist, albumName, rawLastFmUrl);
 
   if (covers.length === 0) {
-    return {
-      errorContent: `Could not find album art for **${albumName}** by **${artist}**.`,
+    // No art found: fall back to the user's placeholder, else the default one.
+    // Nothing is synced/stored for the album, and there are no ◀ ▶ buttons.
+    const placeholder = await resolvePlaceholder(userId);
+    if (!placeholder) {
+      return {
+        errorContent: `Could not find album art for **${albumName}** by **${artist}**.`,
+      };
+    }
+
+    const embed = {
+      title: albumName,
+      description: `-# by **${artist}**\n-# No album art found, showing a placeholder`,
+      color: 0xd51007,
+      footer: { text: footerText, icon_url: LASTFM_RED_ICON },
     };
+    return { embed, currentCover: placeholder as CoverImage | PlaceholderImage, components: [] };
   }
 
   const bestCover = covers[0].url;
@@ -343,21 +487,23 @@ async function prepareCoverData(params: {
   });
 
   const currentCover = covers[0];
+  const color = await ensureCoverColor(currentCover);
+
   const embed = {
     title: albumName,
     description: `-# by **${artist}**`,
-    color: currentCover.color || 0xd51007,
+    color: color || 0xd51007,
     footer: { text: footerText, icon_url: LASTFM_RED_ICON },
   };
 
   const components = buildComponents(sessionId, 0, covers.length);
-  return { embed, currentCover, components };
+  return { embed, currentCover: currentCover as CoverImage | PlaceholderImage, components };
 }
 
 async function resolveAlbumSearch(searchQuery: string, username: string) {
   const apiKey = process.env.LASTFM_API_KEY;
   const apiUrl = `https://ws.audioscrobbler.com/2.0/?method=album.search&album=${encodeURIComponent(searchQuery)}&api_key=${apiKey}&format=json&limit=1`;
-  const response = await fetch(apiUrl);
+  const response = await fetch(apiUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   const data = await response.json();
   const albumData = data.results?.albummatches?.album?.[0];
 
@@ -384,7 +530,7 @@ async function resolveAlbumSearch(searchQuery: string, username: string) {
 async function resolveUserScrobble(lastfmUsername: string, applyYoutubeScrobbleFix: boolean) {
   const apiKey = process.env.LASTFM_API_KEY;
   const apiUrl = `https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&user=${encodeURIComponent(lastfmUsername)}&api_key=${apiKey}&format=json&limit=1`;
-  const response = await fetch(apiUrl);
+  const response = await fetch(apiUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   const data = await response.json();
 
   if (data.error || !data.recenttracks?.track?.length) {
@@ -559,13 +705,25 @@ export async function handlePrefixCover(message: Message, args: string[]) {
       },
     };
 
-    const imageResponse = await fetch(coverImage.url);
-    if (!imageResponse.ok) {
-      await message.reply({ embeds: [embedData] });
+    if ('buffer' in coverImage) {
+      await message.reply({
+        embeds: [embedData],
+        files: [{ attachment: coverImage.buffer, name: coverImage.filename }],
+      });
       return;
     }
 
-    const imageBuffer = Buffer.from(await imageResponse.arrayBuffer());
+    const imageBytes = await fetchImageBytes(coverImage.url);
+    if (!imageBytes) {
+      await message.reply({
+        embeds: [embedData],
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        components: prepared.components as any,
+      });
+      return;
+    }
+
+    const imageBuffer = Buffer.from(imageBytes.buffer, imageBytes.byteOffset, imageBytes.byteLength);
 
     await message.reply({
       embeds: [embedData],
@@ -647,23 +805,26 @@ export async function handleCoverButtonInteraction(
   const originalFooterText =
     originalEmbed?.footer?.text?.split(' • Source:')[0] || `Album: ${session.album}`;
 
-  const embed = {
-    title: session.album,
-    description: `-# by **${session.artist}**`,
-    color: currentCover.color || 0xd51007,
-    footer: { text: originalFooterText, icon_url: LASTFM_RED_ICON },
-  };
-
   const components = buildComponents(sessionId, newIndex, session.covers.length);
 
   waitUntil(
-    sendFinalResponse(
-      interaction.application_id,
-      interaction.token,
-      embed,
-      currentCover,
-      components
-    )
+    (async () => {
+      const color = await ensureCoverColor(currentCover);
+      const embed = {
+        title: session.album,
+        description: `-# by **${session.artist}**`,
+        color: color || 0xd51007,
+        footer: { text: originalFooterText, icon_url: LASTFM_RED_ICON },
+      };
+
+      await sendFinalResponse(
+        interaction.application_id,
+        interaction.token,
+        embed,
+        currentCover,
+        components
+      );
+    })()
   );
 
   return new NextResponse(null, { status: 204 });

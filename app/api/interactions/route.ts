@@ -58,6 +58,7 @@ import { handleJoin } from '@/app/commands/join';
 import { handleRegister } from '@/app/commands/register';
 import { handleMusicPage, handleMusicPageButton } from '@/app/commands/music-page';
 import { handleHelp, handleHelpButton } from '@/app/commands/help';
+import { handleSetPlaceholder } from '@/app/commands/set-placeholder';
 
 export async function POST(req: Request) {
   const { isValid, interaction } = await verifyDiscordRequest(
@@ -144,6 +145,8 @@ export async function POST(req: Request) {
         return handleMusicPage(interaction as APIChatInputApplicationCommandInteraction, waitUntil);
       case 'countdown':
         return handleCountdown(interaction as APIChatInputApplicationCommandInteraction);
+      case 'set-placeholder':
+        return handleSetPlaceholder(interaction as APIChatInputApplicationCommandInteraction);
       default:
         return new NextResponse('Unknown command', { status: 400 });
     }
@@ -304,6 +307,10 @@ export async function POST(req: Request) {
     //#region Buttons
     if (componentInteraction.data.component_type === ComponentType.Button) {
       const buttonInteraction = componentInteraction as APIMessageComponentButtonInteraction;
+
+      if (customId.startsWith('countdown_')) {
+        return handleCountdownInteraction(buttonInteraction, waitUntil);
+      }
 
       if (customId.startsWith('help:')) {
         return handleHelpButton(buttonInteraction);

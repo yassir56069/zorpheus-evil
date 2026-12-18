@@ -15,6 +15,7 @@ import { syncAlbumCover, generateSlug } from '@/utils/database/album-service';
 import { linkAlbumGenres } from '@/utils/database/genre-service';
 import { loveTrack } from '@/utils/lastfm-auth';
 import { waitUntil } from '@/utils/background';
+import { resolvePlaceholder, type PlaceholderImage } from '@/utils/database/placeholder-service';
 
 const LASTFM_RED_ICON = 'https://www.last.fm/static/images/lastfm_avatar_twitter.52a5d69a85ac.png';
 
@@ -98,6 +99,38 @@ async function getDominantColor(imageUrl: string): Promise<number | null> {
     console.error('Error getting dominant color:', error);
   }
   return null;
+}
+
+/**
+ * Edits the deferred/original message. When a placeholder is supplied it is sent as a file
+ * attachment (referenced by the embed via attachment://). `attachments: []` otherwise, so a
+ * placeholder from a previous render is removed on re-sync.
+ */
+async function patchOriginal(
+  webhookUrl: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  body: Record<string, any>,
+  placeholder?: PlaceholderImage | null
+) {
+  if (!placeholder) {
+    return fetch(webhookUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, attachments: [] }),
+    });
+  }
+
+  const formData = new FormData();
+  formData.append(
+    'payload_json',
+    JSON.stringify({ ...body, attachments: [{ id: 0, filename: placeholder.filename }] })
+  );
+  formData.append(
+    'files[0]',
+    new Blob([new Uint8Array(placeholder.buffer)], { type: placeholder.mimeType }),
+    placeholder.filename
+  );
+  return fetch(webhookUrl, { method: 'PATCH', body: formData });
 }
 
 function getBaseUrl(): string {
@@ -192,13 +225,20 @@ async function buildFmMessagePayload(params: {
     albumArtUrl = await findCoverArt(artist, albumName);
   }
 
+  // No art found anywhere: fall back to the user's placeholder, else the default one.
+  // (Only hits the DB on this failure path.)
+  let placeholder: PlaceholderImage | null = null;
   if (!albumArtUrl) {
-    return {
-      errorContent: `Could not find album art for **${trackName}** by **${artist}**.`,
-    };
+    placeholder = await resolvePlaceholder(discordUserId);
+    if (!placeholder) {
+      return {
+        errorContent: `Could not find album art for **${trackName}** by **${artist}**.`,
+      };
+    }
   }
 
-  if (discordUserId !== '508817156847173632' && albumName) {
+  // Never sync a placeholder as if it were the album's real cover.
+  if (albumArtUrl && discordUserId !== '508817156847173632' && albumName) {
     waitUntil(
       (async () => {
         await syncAlbumCover(artist, albumName, albumArtUrl, discordUserId);
@@ -210,7 +250,7 @@ async function buildFmMessagePayload(params: {
     );
   }
 
-  const dominantColor = await getDominantColor(albumArtUrl);
+  const dominantColor = albumArtUrl ? await getDominantColor(albumArtUrl) : null;
   const isNowPlaying = track['@attr']?.nowplaying;
   const footerText = isNowPlaying
     ? `Currently listening: ${lastfmUsername}`
@@ -224,7 +264,7 @@ async function buildFmMessagePayload(params: {
     title: paddedTitle,
     description: `${artist} •  ${albumName} \n${formattedDuration}`,
     color: dominantColor || 0xd51007,
-    thumbnail: { url: albumArtUrl },
+    thumbnail: { url: placeholder ? `attachment://${placeholder.filename}` : albumArtUrl },
     footer: { text: footerText, icon_url: LASTFM_RED_ICON },
   };
 
@@ -249,7 +289,7 @@ async function buildFmMessagePayload(params: {
     },
   ];
 
-  return { embed, components };
+  return { embed, components, placeholder };
 }
 
 //#endregion
@@ -310,11 +350,11 @@ export async function handleFm(interaction: APIChatInputApplicationCommandIntera
           return;
         }
 
-        await fetch(webhookUrl, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ embeds: [result.embed], components: result.components }),
-        });
+        await patchOriginal(
+          webhookUrl,
+          { embeds: [result.embed], components: result.components },
+          result.placeholder
+        );
 
         setTimeout(() => {
           fetch(webhookUrl, {
@@ -386,6 +426,9 @@ export async function handlePrefixFm(message: Message, args: string[]) {
 
     const sent = await message.reply({
       embeds: [result.embed!],
+      files: result.placeholder
+        ? [{ attachment: result.placeholder.buffer, name: result.placeholder.filename }]
+        : undefined,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       components: result.components as any,
     });
@@ -452,16 +495,16 @@ export async function handleFmResync(interaction: APIMessageComponentButtonInter
           await fetch(webhookUrl, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: result.errorContent, embeds: [] }),
+            body: JSON.stringify({ content: result.errorContent, embeds: [], attachments: [] }),
           });
           return;
         }
 
-        await fetch(webhookUrl, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ embeds: [result.embed], components: result.components }),
-        });
+        await patchOriginal(
+          webhookUrl,
+          { embeds: [result.embed], components: result.components },
+          result.placeholder
+        );
       } catch (error) {
         console.error('Error during fm re-sync:', error);
         await fetch(webhookUrl, {

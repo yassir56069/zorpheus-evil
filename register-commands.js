@@ -645,6 +645,28 @@ const commands = [
   },
   //#endregion
 
+//#region Admin: Placeholder
+  {
+    name: 'set-placeholder',
+    description: '[Owner] Set the default placeholder image or a specific user placeholder.',
+    options: [
+      {
+        name: 'image',
+        description: 'The placeholder image to upload.',
+        type: 11, // ATTACHMENT
+        required: true,
+      },
+      {
+        name: 'user',
+        description: 'Optional user to set a custom placeholder for (omit for default).',
+        type: 6, // USER
+        required: false,
+      },
+    ],
+  },
+  //#endregion
+
+
   //#region Assign Genre
   {
     name: 'assign-genre',

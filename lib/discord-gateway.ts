@@ -300,15 +300,6 @@ export async function startDiscordGateway() {
         }
         break;
 
-      case 'featurequeue':
-      case 'fq':
-        try {
-          await handlePrefixFeatureQueue(message, args);
-        } catch (err) {
-          console.error('[Prefix .featurequeue Error]', err);
-        }
-        break;
-
       case 'featurepoints':
       case 'fp':
         try {
